@@ -52,6 +52,7 @@ jobs:
           assert wheel.name.split("-")[1] == __version__, wheel.name
           required = {
               "minimalcode/defaults.json",
+              "minimalcode/computer_use/windows_uia.ps1",
               "minimalcode/provider/sha3_wasm_bg.wasm",
               "minimalcode/webui/assets/index.html",
               "minimalcode/webui/assets/app.css",

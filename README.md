@@ -4,7 +4,7 @@
 
 MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少启动开销、交互层级和上下文浪费，不提供炫技式 TUI。
 
-当前版本：`1.11.3`。运行时依赖只有 `httpx2`（`deepseek_web` 协议额外需要可选的 `wasmtime`），Python 3.11–3.13。
+当前版本：`1.12.0`。运行时依赖只有 `httpx2`（`deepseek_web` 协议额外需要可选的 `wasmtime`），Python 3.11–3.13。
 
 ## 目录
 
@@ -17,6 +17,7 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 - [工具](#工具)
   - [MCP 服务器](#mcp-服务器)
   - [图像理解](#图像理解)
+  - [Computer Use](#computer-use)
   - [实现要点](#实现要点)
 - [配置](#配置)
   - [同时使用多家 API](#同时使用多家-api)
@@ -58,6 +59,7 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 - **搜索质量**：结果按 `rerank_score` 排序后去重，镜像页只保留分数最高的一份；`min_rerank_score` 可过滤低质结果；`web_search` 的 query 支持 `site:`、`-site:`、`-词`、`"精确短语"`、`lang:zh,en`、`after:`、`before:` 等搜索语法。
 - **文件与语音**（DeepSeek 工具 API）：`ocr` 逐页识别 PDF / Word / PowerPoint / 图片；`transcribe` 把音频转写成文字（语音输入）；`speech` 把文本合成为音频写入工作区（语音输出）；`/attach` 上传文档拿 `file_id`，随下一条消息交给模型按原始版式阅读（含文档里的图）；`/listen` 转写后直接作为消息发送，`/say` 朗读指定文本或上一条回答。图像、OCR、语音与网页四个客户端共用一套代理与重试策略。这些接口按页 / 按音频秒 / 按字符计费，所以**不做自动重试**，超限文件在离开本机前就被拒绝。
 - **图像理解**：`read_image` 交给供应商 `vision` 配置指向的任意 OpenAI 兼容端点，格式按文件内容判断（JPEG / PNG / GIF / WebP）；交互模式下空回车可以直接读取剪贴板里的图片。详见[图像理解](#图像理解)。
+- **Computer Use**：Windows 下可选择观察并控制已打开的应用窗口。每次观察同时获取实时截图、UI Automation 无障碍树、焦点和选区，截图交给当前 `vision` 模型识别；元素点击、坐标点击、Unicode 文本、快捷键、滚动、拖拽和控件赋值都使用一次性观察令牌，动作后自动重新观察。默认关闭。
 
 ### 会话与上下文
 
@@ -248,11 +250,14 @@ JSON 输出字段：
 | `transcribe` | 把 16 位 PCM WAV 或 Ogg Opus 音频转写成文字 | `path` |
 | `speech` | 把文本合成为音频并写入工作区 | `text`、`path`、`voice_id` |
 | `read_image` | 读取本地图片并交给配置的 OpenAI 兼容视觉端点，返回描述或对 `prompt` 的回答 | `path`、`prompt` |
+| `computer` | 观察或控制 Windows GUI；组合截图视觉识别与 UIA 无障碍树，支持点击、输入、快捷键、滚动、拖拽和赋值 | `action`、`window_id`、`observation_id`、`element_index`、`x`、`y`、`text`、`key` |
 | `subagent` | 在子 shell 中启动一个新的 `minimalcode`，只返回它的最终答复 | `task`、`cwd`、`timeout`、`max_turns` |
 
 联网默认走 Agent 路径：DeepSeek 预设带完整的 `web_tools` 块并设 `enabled: true`，因此 `web_search` / `web_fetch` 会出现在函数工具列表中。独立 Search/Fetch API 按成功请求计费，具体价格以 DeepSeek 定价页为准；启用它时即使旧配置还写着 `server_tools.enabled: true`，服务端工具也不会覆盖本地工具。要显式使用服务端 Chatbot 工具，请关闭 `web_tools`。
 
 `web_search`、`web_fetch` 由供应商的 `web_tools` 配置启用；`read_image` 由供应商的 `vision` 配置启用；`ocr`、`transcribe`、`speech` 由 DeepSeek 接入点的 `media` 配置启用（当前供应商没有 `media` 时，会用配置里另一个可用的 DeepSeek 接入点），写哪个 `*_path` 就开哪项能力。未启用的供应商既收不到对应的工具定义，直接调用也会被拒绝。
+
+`computer` 由顶层 `computer_use.enabled` 显式开启，并且只在 Windows 上提供。`--read-only` 始终移除它，`tools.allow` 仍需放行 `computer`。
 
 `tools.allow` 给出允许的工具名列表（例如 `["read", "grep", "find"]`），`--read-only` 是它的一种预设。两者取交集，且被禁用的工具不会出现在请求的 `tools` 里；即使模型仍然发起调用（恢复的旧会话、忽略 schema 的供应商），`dispatch` 也会返回形如 `tool 'write' is disabled by --read-only` 的错误。只读模式下列表以外的工具一律不可用，包括 `subagent`（它会启动一个能写文件的子进程）。
 
@@ -313,6 +318,41 @@ MinimalCode 可以作为 MCP 客户端，把外部服务器的工具并入同一
 - `prompt` 可选；缺省时要求模型详细描述图片并逐字转写可见文字，结果超过 `max_chars` 时截断并标记 `<description truncated>`。
 - `read_image` 和其他文件工具一样受工作区限制，读取工作区外的图片需要 `tools.allow_outside_workspace`。
 - 内置默认配置只为 DeepSeek 打开了 `vision`（`deepseek-flash`），其他供应商默认关闭，需要时按上面的结构自行添加。视觉请求始终发给当前聊天接入点的 `vision` 端点，不会借用另一个 DeepSeek 接入点。
+
+### Computer Use
+
+Computer Use 是 Windows 原生 GUI 工具，默认关闭。启用后可以使用已打开应用的真实窗口，而不是模拟网页或终端：
+
+```json
+{
+  "computer_use": {
+    "enabled": true,
+    "vision": true,
+    "settle_ms": 180,
+    "observation_ttl_seconds": 60,
+    "max_depth": 10,
+    "max_nodes": 1200,
+    "max_tree_chars": 60000,
+    "max_screenshot_width": 1600,
+    "allowed_apps": []
+  }
+}
+```
+
+工作流是严格的两步循环：
+
+1. `computer` 的 `open_url` 可以在默认浏览器打开 HTTP(S) 页面；`list` 列出可控制窗口，`observe` 用窗口 ID 获取窗口截图、UIA 无障碍树、焦点、选区和元素索引，并返回一次性 `observation_id`。`observe` 默认使用 `computer_use.vision`：启用时截图直接交给当前供应商的 `vision` 模型识别，不把 base64 图片放进文本上下文；相同截图和问题会复用最多 16 条内存缓存。
+2. `click`、`type`、`key`、`scroll`、`drag`、`set_value` 或 `activate` 必须携带最新 `observation_id`，一次只执行一个动作，完成后自动读取新的无障碍树并刷新截图元数据。动作后的自动刷新默认不调用视觉模型；需要新图片描述时在该动作上显式传入 `vision: true`。令牌超过 `computer_use.observation_ttl_seconds`、元素陈旧或外部窗口变化时都必须重新观察。
+
+坐标是相对目标窗口左上角的像素。优先按无障碍树中的 `element_index` 调用 UI Automation 模式；没有可用模式时才回退到元素中心坐标。文本输入要求先点击编辑控件并观察焦点，`type` 只接受普通文本，换行、Tab 等控制键用 `key`。
+
+安全限制固定生效：终端、PowerShell、命令提示符、Windows 安全中心、文件资源管理器、密码管理器、屏幕覆盖层和登录/凭据窗口不会出现在目标列表中；Windows/Meta 键、`Alt+F4`、`Ctrl+Shift+Esc`、`Ctrl+Alt+Delete` 会被拒绝。删除、提交表单或消息、上传文件、安装软件、修改权限等外部可见动作仍需用户明确确认。`allowed_apps` 可以进一步把目标限制为进程名列表，例如 `["mspaint", "notepad"]`。
+
+Computer Use 不引入新的 Python 运行时依赖：窗口和输入由 Win32 `SendInput`/GDI，无障碍树由系统 PowerShell 的 UI Automation 客户端完成。非 Windows 平台即使误开配置也会在启动工具运行时明确报错。
+
+`computer_use.vision: true` 会让 `observe` 把目标窗口截图发送给当前供应商的 `vision` 模型，其中可能包含屏幕上的私人信息；如果只想本地读取无障碍树，设为 `false`，或用 `allowed_apps` 限制可观察的应用。输入动作默认只刷新无障碍信息，只有显式 `vision: true` 才会增加一次视觉请求。
+
+Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用的配置也不会获得 `computer`，避免多个模型同时争抢鼠标和键盘焦点。
 
 ### 实现要点
 
@@ -620,6 +660,7 @@ minimalcode --anthropic-env
 - `AGENTS.md` / `CLAUDE.md` / `SYSTEM.md` 会进入系统提示词，并在每次运行开始前重新读取（文件不存在则跳过）。解析后的文件必须仍位于声明它的目录中，指向目录外的符号链接会被忽略，避免把工作区外文件带进模型上下文。`/summary` 写入 `AGENTS.md` 的路径同样经过这层校验。
 - `web_fetch` 默认由本进程请求 `web_tools.base_url`；关闭 `web_tools` 并启用 `server_tools` 后才改为 provider 服务端抓取。该地址及其凭据属于可信配置，不要指向不可信或能访问敏感内网的服务。
 - `read_image` 同样受工作区限制，图片以 base64 data URL 内联发送，受 `max_image_bytes` 约束。请求由 MinimalCode 直接发往 `vision.base_url`（未设置时回退到供应商的 `base_url`），与主协议无关，因此该端点及其凭据属于可信配置。
+- `computer` 能直接操作系统 GUI，属于高风险显式开关。它只在用户开启 `computer_use.enabled` 后出现，不能绕过 `tools.allow` 或 `--read-only`；终端、文件资源管理器、安全、密码管理器和登录界面被硬性排除，动作后的截图和 UIA 树必须重新获取。模型仍可能误点应用内的普通按钮，所以不要在不信任的会话里开启。
 - 网页界面默认只绑定 `127.0.0.1`，并校验 `Host` / `Origin` 的主机名与端口。绑定非回环地址时会自动启用 API 令牌；整个页面能在工作区里执行工具，所以不要把 `--web-host 0.0.0.0` 暴露到不受信任的网络，也不要让反向代理改写 `Host` / `Origin` 或记录带令牌的启动日志。
 
 ## 桌宠集成（Clawd on Desk）
@@ -702,7 +743,12 @@ minimalcode/
 │   ├── process.py       #   shell / subagent
 │   ├── remote.py        #   vision / web 工具
 │   ├── media_tools.py   #   ocr / transcribe / speech
+│   ├── computer.py      #   Windows GUI 观察、视觉识别与输入动作
 │   └── validation.py    #   模型参数校验
+├── computer_use/    # Windows Computer Use 原生后端
+│   ├── backend.py   #   窗口、元素、观察快照与后端协议
+│   ├── windows.py   #   Win32 截图/SendInput 与 PowerShell UIA 桥
+│   └── windows_uia.ps1  # 静态 UI Automation 树/动作脚本
 ├── mcp/             # MCP 客户端
 │   ├── protocol.py  #   JSON-RPC、内容与 schema 转换
 │   ├── transport.py #   stdio / streamable HTTP / 旧版 HTTP+SSE
@@ -766,6 +812,7 @@ minimalcode/
 
 | 版本 | 升级时留意 |
 |---|---|
+| 1.12.0 | 新增默认关闭的 Windows `computer` 工具；只有显式开启 `computer_use.enabled` 才会出现。现有配置与会话无需迁移。 |
 | 1.11.3 | 纯可靠性修复：网页输入框的修饰键、坏 JSON / 坏会话的容错、网页端切换失败回滚。直接升级。 |
 | 1.11.2 | 修复 1.11.1 的多行输入回归：`Ctrl+Enter` 与多行粘贴恢复，普通 `Enter` 仍然提交。 |
 | 1.11.1 | DeepSeek 预设重新启用 `web_tools`、把 `server_tools.enabled` 设为 `false`；两者都开时以 `web_tools` 为准（按成功请求计费）。省略 `--sandbox` / `--no-sandbox` 时不再覆盖 `sandbox.enabled`。 |

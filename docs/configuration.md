@@ -1,6 +1,6 @@
 # Configuration reference
 
-Applies to MinimalCode 1.11.3.
+Applies to MinimalCode 1.12.0.
 
 The default configuration root is `~/.MinimalCode`. Override it with `MINIMALCODE_HOME` or `--home`.
 
@@ -9,7 +9,7 @@ Built-in defaults are data, not Python literals: they live in
 
 ## Contents
 
-- [Top-level settings](#top-level-settings) · [Session](#session) · [Shell](#shell) · [Tools](#tools) · [Sandbox](#sandbox) · [Subagents](#subagents) · [Context](#context) · [Output](#output) · [Reminder](#reminder)
+- [Top-level settings](#top-level-settings) · [Session](#session) · [Shell](#shell) · [Tools](#tools) · [Computer Use](#computer-use) · [Sandbox](#sandbox) · [Subagents](#subagents) · [Context](#context) · [Output](#output) · [Reminder](#reminder)
 - [Provider fields](#provider-fields) — [Custom endpoints](#custom-endpoints) · [Which provider supplies the DeepSeek feature set](#which-provider-supplies-the-deepseek-feature-set)
 - [Built-in provider presets](#built-in-provider-presets) · [Claude Code environment](#claude-code-environment)
 - [Web tools](#web-tools) · [Vision](#vision) · [Media tools](#media-tools)
@@ -139,6 +139,63 @@ of unbounded temporary files, so a command that times out while a background
 child still holds its output returns the partial output without blocking or
 filling the disk. A timeout kills the whole process tree, and Ctrl-C follows the
 same cleanup path.
+
+## Computer Use
+
+`computer_use` exposes the Windows-only `computer` tool. It is disabled by
+default because it can operate the user's real GUI. Enabling it grants the
+model observation and input access to non-denied desktop applications.
+
+| Key | Type | Default | Meaning |
+|---|---|---:|---|
+| `enabled` | boolean | `false` | Advertise and dispatch `computer` on Windows |
+| `vision` | boolean | `true` | Enable screenshot analysis; `observe` uses this default |
+| `settle_ms` | integer | `180` | Delay after an input action before re-observation; 0–5000 |
+| `observation_ttl_seconds` | integer | `60` | Maximum age of an `observation_id`; 1–3600 |
+| `max_depth` | integer | `10` | Maximum UI Automation tree depth; 1–30 |
+| `max_nodes` | integer | `1200` | Maximum accessibility elements per observation; 1–5000 |
+| `max_tree_chars` | integer | `60000` | Character cap for the tree returned to the model |
+| `max_screenshot_width` | integer | `1600` | Downscale wider screenshots; 320–4096 |
+| `allowed_apps` | list | `[]` | Optional process-name allowlist, such as `["mspaint", "notepad"]` |
+
+Use `open_url` for a web page, then `list` and `observe`. An observation returns
+the UI Automation tree, focused element, selected text, screenshot metadata,
+and an `observation_id`. When `vision` is enabled, `observe` also sends the
+screenshot to the active provider and returns its visual description. Identical
+screenshot/question pairs reuse one of 16 in-memory descriptions.
+
+Click, type, key, scroll, drag, set-value, and activate actions consume exactly
+that observation and immediately capture a new one. Their automatic refresh is
+accessibility-only by default; pass `vision: true` on the action only when a
+new image description is worth the extra latency and cost. An observation
+expires after `observation_ttl_seconds`, and reusing a stale token or element
+index is rejected.
+
+Coordinates are window-relative. Element actions prefer UI Automation patterns
+and fall back to the element bounds only when no action pattern exists. Typing
+requires a focused editable control and rejects control characters; use
+`Return`, `Tab`, or key chords for those inputs.
+
+The native backend uses Win32 `SendInput` and GDI screenshots plus Windows
+PowerShell UI Automation, so there is no new Python runtime dependency.
+Terminal and PowerShell windows, File Explorer, Windows security/privacy
+settings, password managers, overlays, the ChatGPT/Codex UI, and sign-in
+dialogs are always excluded. Windows/Meta keys and system escape chords are
+rejected. Computer Use
+is never included under `--read-only`, and an explicit `tools.allow` list must
+still include `computer`.
+
+With `vision: true`, the captured window image is sent to the active provider's
+vision endpoint and may contain visible personal or business data. Set
+`vision: false` for accessibility-only operation, or use `allowed_apps` to
+restrict what can be observed.
+
+`subagent` child processes never receive `computer`, even when they inherit an
+enabled configuration. This keeps mouse and keyboard focus under one agent.
+
+Deleting data, submitting forms or messages, uploading files, installing
+software, changing permissions, and other externally visible actions require
+explicit user confirmation at action time.
 
 ## Sandbox
 

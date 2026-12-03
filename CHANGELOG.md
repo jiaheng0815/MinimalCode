@@ -1,5 +1,34 @@
 # 更新日志
 
+## 1.12.0 - 2026-12-03
+
+新增 Windows Computer Use：Agent 可以观察真实应用窗口，把实时截图交给视觉模型识别，并结合 UI Automation 无障碍树执行点击、文本输入、快捷键、滚动、拖拽和控件赋值。
+
+### 新增
+
+- 顶层配置 `computer_use`，默认关闭；支持 `vision`、动作后等待时间、观察令牌有效期、无障碍树深度/节点/字符上限、截图缩放宽度和进程名白名单。
+- `computer` 工具支持 `open_url`、`list`、`observe`、`activate`、`click`、`type`、`key`、`scroll`、`drag`、`set_value`。每次观察返回带 TTL 的一次性 `observation_id`；输入动作消费该令牌，并在动作后自动刷新 UIA 状态。
+- Windows 原生后端使用 Win32 窗口枚举、`PrintWindow`/GDI 截图、Unicode/虚拟键 `SendInput` 和系统 PowerShell UI Automation。没有新增 Python 运行时依赖。
+- 截图直接发送给当前供应商的 `vision` 客户端并返回识别文本，不把 base64 图片放进模型上下文；相同截图和问题复用最多 16 条成功识别缓存。动作后的自动刷新默认只取无障碍信息，显式 `vision=true` 才增加视觉请求。
+- 新公开包 `minimalcode.computer_use` 与 `minimalcode.tools.COMPUTER_SCHEMA`；wheel 包含静态 `windows_uia.ps1` 辅助脚本。
+
+### 安全
+
+- `computer` 不进入 `--read-only`，启用后仍需被 `tools.allow` 放行；非 Windows 平台启用配置会明确报错。
+- `subagent` 子进程不会获得 `computer`，避免多个 Agent 同时控制鼠标和键盘。
+- 终端、命令提示符、PowerShell、文件资源管理器、Windows 安全/隐私设置、密码管理器、屏幕覆盖层、ChatGPT/Codex UI 和登录/凭据窗口被排除。
+- Windows/Meta 键、`Alt+F4`、`Ctrl+Shift+Esc`、`Ctrl+Alt+Delete` 被拒绝；文本输入拒绝控制字符，控制键必须显式使用 `key`。
+- 删除数据、提交表单或消息、上传文件、安装软件、修改权限等外部可见动作仍要求用户在执行时明确确认。
+
+### 测试
+
+- 新增 Computer Use 配置、工具 schema、只读和 allowlist 门禁、窗口/应用白名单、观察令牌过期、动作后刷新、视觉缓存、按需视觉调用、焦点检查、控制字符、系统快捷键和 Agent 工具循环回归测试。
+- 在真实 Windows Paint 窗口上验证了截图、UIA 树、元素 Invoke、坐标点击、Unicode 输入与快捷键重新观察链路。
+
+### 变更
+
+- 版本号升级到 1.12.0。现有配置无需修改；`computer_use.enabled` 未显式设为 `true` 时不会出现新工具。
+
 ## 1.11.3 - 2026-11-27
 
 完整审计 Agent 的输入、协议、会话、工具循环与网页运行时边界，并修复发布 1.11.2 后仍存在的稳定性、安全性与多行输入问题。

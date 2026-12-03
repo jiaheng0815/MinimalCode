@@ -19,6 +19,17 @@
     "max_results": 200,
     "max_parallel": 4
   },
+  "computer_use": {
+    "enabled": false,
+    "vision": true,
+    "settle_ms": 180,
+    "observation_ttl_seconds": 60,
+    "max_depth": 10,
+    "max_nodes": 1200,
+    "max_tree_chars": 60000,
+    "max_screenshot_width": 1600,
+    "allowed_apps": []
+  },
   "sandbox": {
     "enabled": false,
     "backend": "local",

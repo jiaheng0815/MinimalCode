@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "minimalcode"
 dynamic = ["version"]
-description = "A configurable coding agent with MCP servers and Responses/Chat/Anthropic support"
+description = "A coding agent with Windows Computer Use, MCP servers, and multi-provider APIs"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.14"
-keywords = ["coding-agent", "cli", "terminal", "openai", "anthropic", "deepseek", "openai-compatible", "multi-provider", "mcp"]
+keywords = ["coding-agent", "cli", "terminal", "computer-use", "gui", "openai", "anthropic", "deepseek", "openai-compatible", "multi-provider", "mcp"]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
@@ -47,7 +47,12 @@ version = {attr = "minimalcode.__version__"}
 include = ["minimalcode*"]
 
 [tool.setuptools.package-data]
-minimalcode = ["defaults.json", "provider/sha3_wasm_bg.wasm", "webui/assets/*"]
+minimalcode = [
+  "defaults.json",
+  "computer_use/*.ps1",
+  "provider/sha3_wasm_bg.wasm",
+  "webui/assets/*",
+]
 
 [tool.ruff]
 line-length = 88

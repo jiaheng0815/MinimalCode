@@ -25,6 +25,7 @@ TOOL_NAMES = frozenset(
         "grep",
         "find",
         "subagent",
+        "computer",
         "read_image",
         "web_search",
         "web_fetch",
@@ -336,6 +337,93 @@ SUBAGENT_SCHEMA: dict[str, Any] = {
     },
 }
 
+COMPUTER_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "computer",
+        "description": (
+            "Open an HTTP(S) page or observe/control a Windows application "
+            "window. Use action='open_url', then action='list' and "
+            "action='observe'. Every input action must use the latest "
+            "observation_id, performs one action, and returns a fresh observation. "
+            "Observe analyzes the screenshot with the configured vision model by "
+            "default. Input actions refresh accessibility only unless vision=true. "
+            "Never automate terminals, security or password-manager windows. Ask "
+            "the user before deleting data, submitting forms or messages, uploading "
+            "files, installing software, changing permissions, or other externally "
+            "visible actions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list",
+                        "open_url",
+                        "observe",
+                        "activate",
+                        "click",
+                        "type",
+                        "key",
+                        "scroll",
+                        "drag",
+                        "set_value",
+                    ],
+                },
+                "window_id": {"type": "integer", "minimum": 1},
+                "url": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "description": "Absolute HTTP or HTTPS URL for open_url",
+                },
+                "observation_id": {"type": "string"},
+                "element_index": {"type": "integer", "minimum": 1},
+                "x": {"type": "integer", "minimum": 0},
+                "y": {"type": "integer", "minimum": 0},
+                "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
+                "mouse_button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"],
+                    "default": "left",
+                },
+                "text": {"type": "string", "maxLength": 20000},
+                "key": {
+                    "type": "string",
+                    "description": (
+                        "One key chord such as Return, Tab, Escape, "
+                        "Control_L+a, or Shift_L+Tab. Windows/Meta keys are denied."
+                    ),
+                },
+                "scroll_x": {
+                    "type": "integer",
+                    "minimum": -100,
+                    "maximum": 100,
+                    "default": 0,
+                },
+                "scroll_y": {
+                    "type": "integer",
+                    "minimum": -100,
+                    "maximum": 100,
+                    "default": 0,
+                },
+                "to_x": {"type": "integer", "minimum": 0},
+                "to_y": {"type": "integer", "minimum": 0},
+                "vision": {
+                    "type": ["boolean", "null"],
+                    "description": (
+                        "Observe defaults to computer_use.vision; input-action "
+                        "refresh defaults to false and can opt in per action"
+                    ),
+                },
+                "vision_prompt": {"type": ["string", "null"]},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 
 def _web_schemas(web_client: ProviderWebClient) -> list[dict[str, Any]]:
     """Build provider-backed web schemas with the configured result bounds."""
@@ -530,6 +618,7 @@ def available_tool_schemas(
     mcp_schemas: list[dict[str, Any]] | None = None,
     media_client: Any = None,
     server_tools: tuple[str, ...] = (),
+    computer: bool = False,
 ) -> list[dict[str, Any]]:
     """Return the schemas enabled by the active clients and depth limit.
 
@@ -549,6 +638,8 @@ def available_tool_schemas(
     schemas = list(TOOL_SCHEMAS)
     if subagent:
         schemas.append(SUBAGENT_SCHEMA)
+    if computer:
+        schemas.append(COMPUTER_SCHEMA)
     if vision_client is not None and vision_client.enabled:
         schemas.append(READ_IMAGE_SCHEMA)
     if web_client is not None and web_client.enabled and not server_tools:

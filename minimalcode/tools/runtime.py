@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import inspect
+import os
 from pathlib import Path
 from typing import Any
 
+from ..computer_use import ComputerBackend
 from ..config import Settings
 from ..errors import ConfigError, ToolError
 from ..mcp import MCPManager
@@ -15,6 +17,7 @@ from ..shell import ShellSpec
 from ..subagent import depth_from_env as subagent_depth_from_env
 from ..vision import ProviderVisionClient
 from ..web import ProviderWebClient
+from .computer import ComputerToolsMixin
 from .files import FileToolsMixin
 from .media_tools import MediaToolsMixin
 from .process import ProcessToolsMixin
@@ -40,6 +43,7 @@ def start_mcp_servers(
 
 
 class ToolRuntime(
+    ComputerToolsMixin,
     FileToolsMixin,
     SearchToolsMixin,
     ProcessToolsMixin,
@@ -67,6 +71,7 @@ class ToolRuntime(
         thinking: str | None = None,
         read_only: bool = False,
         mcp_manager: MCPManager | None = None,
+        computer_backend: ComputerBackend | None = None,
     ):
         self.settings = settings
         self.cwd = cwd.resolve()
@@ -86,10 +91,20 @@ class ToolRuntime(
         self.provider_name = provider_name
         self.model = model
         self.thinking = thinking
+        self.subagent_depth = subagent_depth_from_env()
+        self.computer_backend = computer_backend
+        self.computer_configured = bool(settings.get("computer_use.enabled", False))
+        if self.computer_configured and os.name != "nt" and computer_backend is None:
+            raise ConfigError("computer_use.enabled is supported on Windows only")
+        self.computer_enabled = (
+            self.computer_configured
+            and self.subagent_depth == 0
+            and (os.name == "nt" or computer_backend is not None)
+        )
+        self._load_computer_state()
 
         # Subagent depth is inherited from the child environment so a nested
         # process cannot recurse without bound.
-        self.subagent_depth = subagent_depth_from_env()
         self.subagent_max_depth = int(settings.get("subagent.max_depth", 2))
         self.subagent_enabled = (
             bool(settings.get("subagent.enabled", True))
@@ -172,6 +187,8 @@ class ToolRuntime(
         configured = settings.get("tools.allow")
         mcp_names = self.mcp.tool_names
         available = set(TOOL_NAMES) | set(mcp_names)
+        if not self.computer_configured:
+            available.discard("computer")
         allowed = set(available)
         if configured is not None:
             if not isinstance(configured, list) or not configured:
@@ -310,10 +327,15 @@ class ToolRuntime(
             "ocr": self.ocr,
             "transcribe": self.transcribe,
             "speech": self.speech,
+            "computer": self.computer,
         }
         handler = handlers.get(name)
         if handler is None and not (is_mcp_tool(name) and self.mcp.owns(name)):
             raise ToolError(f"unknown tool: {name}")
+        if name == "computer" and not self.computer_enabled:
+            if self.computer_configured and self.subagent_depth > 0:
+                raise ToolError("computer use is unavailable in subagent processes")
+            raise ToolError("computer use is disabled; set computer_use.enabled=true")
         if name not in self.allowed_tools:
             # The model can only ask for what was advertised, but a replayed
             # session or a provider that ignores the schema list must still be
@@ -381,6 +403,13 @@ class ToolRuntime(
             detail = clip(str(arguments.get("query", "")))
         elif name == "web_fetch":
             detail = clip(str(arguments.get("url", "")))
+        elif name == "computer":
+            action = clip(str(arguments.get("action", "")), 40)
+            if action == "open_url":
+                detail = clip(str(arguments.get("url", "")))
+                return f"[{name}] {action} {detail}"
+            window = arguments.get("window_id")
+            detail = f"{action} window={window}" if window is not None else action
         elif is_mcp_tool(name):
             # The activity line already carries the full tool name; the
             # argument names are what a human needs to see move.

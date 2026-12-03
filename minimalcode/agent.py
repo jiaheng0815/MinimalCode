@@ -701,6 +701,7 @@ class Agent:
             allowed=self._allowed_tools(tool_runtime),
             mcp_schemas=mcp_schemas,
             server_tools=tuple(getattr(tool_runtime, "server_tools", ())),
+            computer=bool(getattr(tool_runtime, "computer_enabled", False)),
         )
 
     def refresh_tools(self) -> list[str]:

@@ -417,6 +417,32 @@ class ConfigTests(unittest.TestCase):
                 _, provider = settings.provider_config("deepseek")
             self.assertIs(provider["latest_reminder"], False)
 
+    def test_computer_use_is_opt_in_and_validates_its_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            path = ensure_config(home)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(data["computer_use"]["enabled"])
+            self.assertTrue(data["computer_use"]["vision"])
+            self.assertEqual(data["computer_use"]["observation_ttl_seconds"], 60)
+            data["computer_use"]["max_depth"] = 0
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "computer_use.max_depth"):
+                load_settings(home, require_file=True)
+
+            data["computer_use"]["max_depth"] = 10
+            data["computer_use"]["allowed_apps"] = ["notepad", 7]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "allowed_apps"):
+                load_settings(home, require_file=True)
+
+            data["computer_use"]["allowed_apps"] = []
+            data["computer_use"]["enabled"] = "${COMPUTER_USE_ENABLED}"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with patch.dict(os.environ, {"COMPUTER_USE_ENABLED": "true"}):
+                settings = load_settings(home, require_file=True)
+            self.assertIs(settings.data["computer_use"]["enabled"], True)
+
     def test_unresolved_provider_environment_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)

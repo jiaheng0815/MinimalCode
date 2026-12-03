@@ -285,6 +285,22 @@ def _coerce_root_values(data: dict[str, Any], paths: set[tuple[str, ...]]) -> No
                 "max_results",
             ),
         )
+    computer_use = data.get("computer_use")
+    if isinstance(computer_use, dict):
+        _coerce_keys(
+            computer_use,
+            "computer_use",
+            paths,
+            bools=("enabled", "vision"),
+            ints=(
+                "settle_ms",
+                "observation_ttl_seconds",
+                "max_depth",
+                "max_nodes",
+                "max_tree_chars",
+                "max_screenshot_width",
+            ),
+        )
     subagent = data.get("subagent")
     if isinstance(subagent, dict):
         _coerce_keys(
@@ -444,6 +460,59 @@ def _validate_server_tools(block: dict[str, Any], path: Path, key: str) -> None:
             raise ConfigError(f"{path}: {key}.{field} must be a boolean")
 
 
+def _validate_computer_use(block: dict[str, Any], path: Path) -> None:
+    """Validate the opt-in Windows GUI automation block."""
+    for key in ("enabled", "vision"):
+        if not isinstance(block.get(key), bool):
+            raise ConfigError(f"{path}: computer_use.{key} must be a boolean")
+    _validate_integer(
+        block.get("settle_ms"),
+        path,
+        "computer_use.settle_ms",
+        minimum=0,
+        maximum=5000,
+    )
+    _validate_integer(
+        block.get("observation_ttl_seconds"),
+        path,
+        "computer_use.observation_ttl_seconds",
+        minimum=1,
+        maximum=3600,
+    )
+    _validate_integer(
+        block.get("max_depth"),
+        path,
+        "computer_use.max_depth",
+        minimum=1,
+        maximum=30,
+    )
+    _validate_integer(
+        block.get("max_nodes"),
+        path,
+        "computer_use.max_nodes",
+        minimum=1,
+        maximum=5000,
+    )
+    _validate_integer(
+        block.get("max_tree_chars"),
+        path,
+        "computer_use.max_tree_chars",
+        minimum=1000,
+        maximum=500000,
+    )
+    _validate_integer(
+        block.get("max_screenshot_width"),
+        path,
+        "computer_use.max_screenshot_width",
+        minimum=320,
+        maximum=4096,
+    )
+    allowed_apps = block.get("allowed_apps")
+    if not isinstance(allowed_apps, list):
+        raise ConfigError(f"{path}: computer_use.allowed_apps must be a list")
+    _validate_string_list(allowed_apps, path, "computer_use.allowed_apps")
+
+
 def _validate(data: dict[str, Any], path: Path) -> None:
     provider = data.get("provider")
     model = data.get("model")
@@ -473,6 +542,7 @@ def _validate(data: dict[str, Any], path: Path) -> None:
     for key in (
         "shell",
         "tools",
+        "computer_use",
         "subagent",
         "context",
         "session",
@@ -487,6 +557,7 @@ def _validate(data: dict[str, Any], path: Path) -> None:
 
     _validate_integrations(data["integrations"], path)
     _validate_reminder(data["reminder"], path)
+    _validate_computer_use(data["computer_use"], path)
 
     shell = data["shell"]
     shell_path = shell.get("path")

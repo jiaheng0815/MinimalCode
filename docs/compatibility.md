@@ -1,6 +1,6 @@
 # Compatibility and migration
 
-Applies to MinimalCode 1.11.3.
+Applies to MinimalCode 1.12.0.
 
 The public API of a package is the set of names in its `__all__`. Everything
 else is internal and may move between releases.
@@ -10,9 +10,10 @@ session format, or import path has been removed (1.0 – 1.6.0 kept the same
 promise; the per-version sections below record anything that moved), and the
 0.6 → 0.7 migration still describes the current public surface
 (`minimalcode.httpclient`, `minimalcode.clipboard`, `minimalcode.mcp`,
-`minimalcode.media`, and `minimalcode.webui` are new modules, not renamed
-ones). Every change is additive: new tools join `tools.allow` and the read-only
-set, every new settings block is optional, and a `settings.json` written for
+`minimalcode.media`, `minimalcode.webui`, and `minimalcode.computer_use` are
+new modules, not renamed ones). Every change is additive: new tools join
+`tools.allow` (and the read-only set only when safe), every new settings block
+is optional, and a `settings.json` written for
 1.6.0 keeps working unchanged. The 1.8.0 web UI drives the same agent and the
 same JSONL files, so a conversation started in the browser is the file
 `--continue` resumes in the terminal.
@@ -25,6 +26,7 @@ keys. Each version links to its own section.
 
 | Version | Kind | What it means when upgrading |
 |---|---|---|
+| [1.12.0](#what-1120-added) | added | Windows Computer Use: the opt-in `computer` tool, `computer_use` package, screenshot vision recognition, UI Automation observation, and simulated input. |
 | [1.11.3](#what-1113-fixed) | fixed | Hardening only: malformed input, protocol replay, web-runtime switching, modified-Enter handling. |
 | [1.11.2](#what-1112-fixed) | fixed | The multiline input regression from 1.11.1: `LF` and modified Enter insert a newline, plain `Enter` submits, a paste stays whole. |
 | [1.11.1](#what-1111-fixed) | fixed | The Agent web path works again: the bundled DeepSeek presets enable `web_tools` and disable `server_tools`. An omitted `--sandbox` flag no longer overrides `sandbox.enabled`. |
@@ -43,6 +45,24 @@ Three keys changed their effective default without changing their name:
 1.11.1), and `providers.<name>.thinking` in 1.11.0. A file that explicitly
 wrote the old value keeps it: nothing is rewritten on the user's behalf, and no
 `init` or `config` command repairs a stale block.
+
+## What 1.12.0 added
+
+- `computer_use.enabled` adds the Windows-only `computer` tool. It is disabled
+  by default and is not part of `--read-only`.
+- `computer` combines real-time target-window screenshots, the active
+  provider's vision model, UI Automation tree/focus/selection data, TTL-bounded
+  observation tokens, and post-action re-observation. Observation descriptions
+  have a bounded in-memory cache; action refreshes are accessibility-only unless
+  the action opts into `vision: true`.
+- Supported actions are `open_url`, `list`, `observe`, `activate`, `click`,
+  `type`, `key`, `scroll`, `drag`, and `set_value`. Element actions prefer
+  accessibility patterns and exact coordinates remain available as a fallback.
+- `minimalcode.computer_use` and `minimalcode.tools.COMPUTER_SCHEMA` are new
+  public package surfaces. The existing CLI, provider protocols, session
+  format, and tool schemas are otherwise unchanged.
+- No new Python runtime dependency is introduced. The Windows backend uses
+  `ctypes`/Win32, GDI, and the system Windows PowerShell UI Automation assembly.
 
 ## What 1.11.3 fixed
 

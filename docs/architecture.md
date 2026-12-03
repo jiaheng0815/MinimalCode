@@ -1,6 +1,6 @@
 # Architecture
 
-Applies to MinimalCode 1.11.3.
+Applies to MinimalCode 1.12.0.
 
 MinimalCode keeps one process and one HTTP connection pool per run. There is no daemon, UI framework, embedded database, or background service.
 
@@ -37,6 +37,7 @@ CLI
 | `clipboard.py` | Cross-platform clipboard image reader (PowerShell, osascript, wl-paste, xclip) |
 | `importer.py` | `import-pi`: Pi settings discovery, provider/model/context-window migration, optional API-key copy |
 | `tools/` | Tool schemas, workspace-bound file/search/process tools, and dispatch |
+| `computer_use/` | Windows GUI backend: Win32 window enumeration, SendInput, GDI screenshots, UI Automation snapshots |
 | `mcp/` | MCP client: JSON-RPC framing, stdio/HTTP/SSE transports, tool discovery, and the server manager |
 | `subagent.py` | Child `minimalcode -p` command construction, depth tracking |
 | `session.py` | Append-only JSONL history, conversation title event, project-scoped discovery, post-compaction rewrite |
@@ -50,8 +51,9 @@ CLI
 
 ## Package layout
 
-0.7.0 split the four large modules into packages; 1.8.0 added `webui/` as the
-fifth. Only the names listed in a package's `__all__` are public; the pre-split
+0.7.0 split the four large modules into packages; 1.8.0 added `webui/` and
+1.12.0 added `computer_use/`. Only the names listed in a package's `__all__`
+are public; the pre-split
 module-level aliases were removed. Private helpers are imported from the
 submodule that defines and uses them.
 
@@ -67,12 +69,36 @@ submodule that defines and uses them.
 | `process.py` | `shell` and `subagent`: command construction, sandbox entry, child exit code |
 | `remote.py` | Provider-backed `read_image`, plus the optional local `web_search` / `web_fetch` fallback |
 | `media_tools.py` | Provider-backed `ocr`, `transcribe`, `speech`, and the `/attach` document upload |
+| `computer.py` | `computer` action routing, TTL-bounded observation tokens, bounded vision cache, stale-state checks |
 | `validation.py` | Argument arity/type checks before a handler runs |
 
-`ToolRuntime` is composed from the file, search, process, remote, and media
-mixins, so every tool shares one sandbox, workspace, and configuration
+`ToolRuntime` is composed from the file, search, process, remote, media, and
+Computer Use mixins, so every tool shares one sandbox, workspace, and configuration
 instance. It also owns the `MCPManager`, so the discovered MCP tools follow the
 same `tools.allow`, `--read-only`, and dispatch path as the built-in ones.
+
+### `computer_use/`
+
+`backend.py` defines the platform-neutral `WindowInfo`, `Rect`,
+`ElementReference`, and `ComputerObservation` records plus the backend protocol.
+`windows.py` enumerates safe top-level windows, captures the target through
+`PrintWindow`/GDI and encodes a PNG with only the standard library, converts
+screen-relative input through `SendInput`, and launches
+`windows_uia.ps1` for accessibility snapshots and UI Automation actions.
+
+The PowerShell helper is a static packaged asset. Requests arrive as JSON on
+stdin; model text is never interpolated into a PowerShell command. It walks the
+Control View tree with depth/node caps, assigns stable indexes and runtime IDs,
+redacts password fields, and invokes Value/Invoke/SelectionItem/Toggle patterns.
+The Python backend applies the process denylist before any capture or input and
+rejects terminal, security, password-manager, overlay, login, ChatGPT, and
+Codex windows.
+
+`tools/computer.py` creates one observation token per snapshot. Every mutating
+action consumes that exact token, executes one action, waits `settle_ms`, and
+captures a fresh screenshot plus UIA tree. Screenshot bytes go directly to the
+active provider's vision client; only the description, dimensions, hash, and
+accessibility state enter the tool result.
 
 The web path has two sources and one switch. `deepseek.server_tools(config)`
 returns the Chatbot server-side tools the provider declares on the request

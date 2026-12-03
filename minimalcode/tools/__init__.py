@@ -24,6 +24,7 @@ from typing import Any
 from ..errors import ToolError
 from .runtime import ToolRuntime
 from .schemas import (
+    COMPUTER_SCHEMA,
     READ_IMAGE_SCHEMA,
     SUBAGENT_SCHEMA,
     TOOL_SCHEMAS,
@@ -31,6 +32,7 @@ from .schemas import (
 )
 
 __all__ = [
+    "COMPUTER_SCHEMA",
     "READ_IMAGE_SCHEMA",
     "SUBAGENT_SCHEMA",
     "TOOL_SCHEMAS",
