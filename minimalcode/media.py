@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -25,7 +26,13 @@ import httpx2
 
 from .config import provider_api_key
 from .errors import ToolError
-from .httpclient import build_client, build_headers, join_url_path, merge_headers
+from .httpclient import (
+    _read_response_body,
+    build_client,
+    build_headers,
+    join_url_path,
+    merge_headers,
+)
 
 # Uploaded as `purpose`. `text_recognition` drops the images of a document,
 # `rich_layout_recognition` keeps them in place next to the text, and
@@ -39,13 +46,20 @@ VOICE_IDS = frozenset({"stella", "tide"})
 # Documented ceilings, kept as defaults so a local limit can only tighten them.
 _MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 _MAX_AUDIO_BYTES = 8 * 1024 * 1024
+_MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_ERROR_RESPONSE_BYTES = 4 * 1024
+_TRUNCATION_MARKER = "\n<content truncated>"
 
 
 def _clip(text: str, limit: int) -> str:
-    """Bound one text field so a huge document cannot flood the context."""
+    """Bound one text field exactly, counting the truncation marker."""
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
-    return text[:limit] + "\n<content truncated>"
+    if limit <= len(_TRUNCATION_MARKER):
+        return _TRUNCATION_MARKER[:limit]
+    return text[: limit - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
 
 
 def _error_message(body: Any) -> str | None:
@@ -89,7 +103,7 @@ class ProviderMediaClient:
         self._tts_path = ""
         self._files_path = ""
         self._endpoint = ""
-        self._file_ids: dict[str, str] = {}
+        self._file_ids: dict[tuple[str, str, str], str] = {}
         self._client: httpx2.Client | None = None
 
         media = config.get("media")
@@ -206,14 +220,26 @@ class ProviderMediaClient:
         if not self.enabled or self._client is None:
             raise ToolError(f"media tools are not enabled for provider {self.name!r}")
         url = join_url_path(self._endpoint, path)
-        timeout = httpx2.Timeout(
-            self._timeout_seconds, connect=min(20.0, self._timeout_seconds)
-        )
+        deadline = time.monotonic() + self._timeout_seconds
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolError("provider media request timed out before it started")
+        timeout = httpx2.Timeout(remaining, connect=min(20.0, remaining))
         try:
-            response = self._client.post(
-                url, data=form, files=files, json=payload, timeout=timeout
+            request = self._client.build_request(
+                "POST",
+                url,
+                data=form,
+                files=files,
+                json=payload,
+                timeout=timeout,
             )
-        except httpx2.HTTPError as exc:
+            response = self._client.send(request, stream=True)
+        except (RecursionError, TypeError, ValueError) as exc:
+            raise ToolError(
+                f"provider media request serialization failed: {exc}"
+            ) from exc
+        except (httpx2.HTTPError, httpx2.InvalidURL, OSError) as exc:
             raise ToolError(f"provider media request failed: {exc}") from exc
         try:
             if 300 <= response.status_code < 400:
@@ -223,22 +249,38 @@ class ProviderMediaClient:
                     f"{location or 'another location'}; refusing to forward "
                     "credentials and request data"
                 )
-            body = response.content
             if response.status_code >= 400:
-                detail = body.decode("utf-8", errors="replace")[:2000]
+                error_body = _read_response_body(
+                    response,
+                    limit=_MAX_ERROR_RESPONSE_BYTES,
+                    deadline=deadline,
+                    label="provider media",
+                    monotonic=time.monotonic,
+                )
+                detail = error_body.decode("utf-8", errors="replace")[:2000]
                 raise ToolError(
                     "provider media request failed with HTTP "
                     f"{response.status_code}: {detail}"
                 )
+            body_limit = (
+                _MAX_JSON_RESPONSE_BYTES
+                if as_json
+                else (limit if limit is not None else _MAX_JSON_RESPONSE_BYTES)
+            )
+            body = _read_response_body(
+                response,
+                limit=body_limit,
+                deadline=deadline,
+                label="provider media",
+                monotonic=time.monotonic,
+            )
+        except httpx2.HTTPError as exc:
+            raise ToolError(f"provider media response read failed: {exc}") from exc
         finally:
             response.close()
         if not as_json:
             if not body:
                 raise ToolError("provider media request returned an empty body")
-            if limit is not None and len(body) > limit:
-                raise ToolError(
-                    f"provider media request returned more than {limit} bytes"
-                )
             return body
         parsed = self._parse_json(body)
         message = _error_message(parsed)
@@ -252,7 +294,7 @@ class ProviderMediaClient:
         """Parse a JSON body, tolerating the keep-alive newlines before it."""
         try:
             parsed = json.loads(body.decode("utf-8", errors="replace"))
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ToolError("provider media response was not JSON") from exc
         if not isinstance(parsed, dict):
             raise ToolError("provider media response must be an object")
@@ -292,21 +334,31 @@ class ProviderMediaClient:
         body = self._upload_bytes(self._ocr_path, filename, data, purpose=chosen)
         pages = body.get("pages")
         entries: list[dict[str, Any]] = []
-        if isinstance(pages, list):
-            for raw in pages[: self.max_pages]:
-                if not isinstance(raw, dict):
-                    continue
-                text = raw.get("text")
-                entries.append(
-                    {
-                        "index": raw.get("index"),
-                        "text": text if isinstance(text, str) else "",
-                        "finish_reason": raw.get("finish_reason"),
-                    }
-                )
+        raw_pages = pages if isinstance(pages, list) else []
+        truncated = len(raw_pages) > self.max_pages
+        for raw in raw_pages[: self.max_pages]:
+            if not isinstance(raw, dict):
+                truncated = True
+                continue
+            raw_text = raw.get("text")
+            if raw_text is not None and not isinstance(raw_text, str):
+                truncated = True
+            text = raw_text if isinstance(raw_text, str) else ""
+            if len(text) > self.max_chars:
+                truncated = True
+            entries.append(
+                {
+                    "index": raw.get("index"),
+                    "text": _clip(text, self.max_chars),
+                    "finish_reason": raw.get("finish_reason"),
+                }
+            )
+        reported_pages = body.get("page_count")
+        if isinstance(reported_pages, int) and reported_pages > len(entries):
+            truncated = True
         joined = "\n\n".join(entry["text"] for entry in entries)
-        truncated = len(joined) > self.max_chars
-        if truncated:
+        if len(joined) > self.max_chars:
+            truncated = True
             joined = _clip(joined, self.max_chars)
         clipped = any(entry["finish_reason"] == "length" for entry in entries)
         return {
@@ -403,7 +455,11 @@ class ProviderMediaClient:
         self._check_upload(filename, data, limit=self.max_upload_bytes)
         # The same bytes never need a second paid upload: the id is reusable, so
         # re-attaching a file costs one hash instead of a full parse.
-        cache_key = f"{filename}:{hashlib.sha256(data).hexdigest()}"
+        cache_key = (
+            chosen,
+            filename,
+            hashlib.sha256(data).hexdigest(),
+        )
         cached = self._file_ids.get(cache_key)
         if cached is not None:
             return {

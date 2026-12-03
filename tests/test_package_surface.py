@@ -8,8 +8,10 @@ in place and make sure a shim cannot be reintroduced silently.
 from __future__ import annotations
 
 import importlib
+import tomllib
 import unittest
 import warnings
+from pathlib import Path
 
 # Names that lived on the four single modules before the package split. They are
 # not re-exported anymore; each one now belongs to a submodule.
@@ -63,10 +65,20 @@ REMOVED_NAMES = {
     ),
 }
 
+STABLE_PACKAGES = (*REMOVED_NAMES, "minimalcode.mcp", "minimalcode.webui")
+
+RUNTIME_ASSETS = {
+    "minimalcode/defaults.json",
+    "minimalcode/provider/sha3_wasm_bg.wasm",
+    "minimalcode/webui/assets/index.html",
+    "minimalcode/webui/assets/app.css",
+    "minimalcode/webui/assets/app.js",
+}
+
 
 class PackageSurfaceTests(unittest.TestCase):
     def test_public_names_are_importable(self) -> None:
-        for package in REMOVED_NAMES:
+        for package in STABLE_PACKAGES:
             with self.subTest(package=package):
                 module = importlib.import_module(package)
                 self.assertTrue(module.__all__)
@@ -86,7 +98,7 @@ class PackageSurfaceTests(unittest.TestCase):
                     getattr(module, name)
 
     def test_unknown_attributes_use_normal_attribute_errors(self) -> None:
-        for package in REMOVED_NAMES:
+        for package in STABLE_PACKAGES:
             with (
                 self.subTest(package=package),
                 self.assertRaises(AttributeError),
@@ -96,7 +108,7 @@ class PackageSurfaceTests(unittest.TestCase):
                 getattr(module, missing)
 
     def test_package_imports_do_not_emit_deprecation_warnings(self) -> None:
-        for package in REMOVED_NAMES:
+        for package in STABLE_PACKAGES:
             with (
                 self.subTest(package=package),
                 warnings.catch_warnings(record=True) as caught,
@@ -109,6 +121,23 @@ class PackageSurfaceTests(unittest.TestCase):
                     if issubclass(item.category, DeprecationWarning)
                 ]
                 self.assertEqual(deprecations, [])
+
+    def test_declared_package_data_exists(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with (root / "pyproject.toml").open("rb") as pyproject_file:
+            pyproject = tomllib.load(pyproject_file)
+        patterns = pyproject["tool"]["setuptools"]["package-data"]["minimalcode"]
+        declared_assets = {
+            path.relative_to(root).as_posix()
+            for pattern in patterns
+            for path in root.glob(f"minimalcode/{pattern}")
+            if path.is_file()
+        }
+        self.assertEqual(
+            set(RUNTIME_ASSETS) - declared_assets,
+            set(),
+            "Required runtime assets must be declared and exist on disk",
+        )
 
 
 if __name__ == "__main__":

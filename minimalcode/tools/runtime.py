@@ -142,11 +142,22 @@ class ToolRuntime(
                     f"({cap:g}s)"
                 )
 
+    def refresh_tools(self) -> list[str]:
+        """Refresh MCP tools and reapply the original dispatch policy."""
+        added = self.mcp.refresh()
+        self.allowed_tools = self._allowed_tool_names(
+            self.settings,
+            read_only=self.read_only,
+            allow_empty=True,
+        )
+        return added
+
     def _allowed_tool_names(
         self,
         settings: Settings,
         *,
         read_only: bool,
+        allow_empty: bool = False,
     ) -> frozenset[str]:
         """Resolve ``tools.allow`` and ``--read-only`` into one name set.
 
@@ -155,6 +166,8 @@ class ToolRuntime(
         names are a configuration error rather than a no-op. ``mcp__<server>``
         and ``mcp__<server>__*`` select every tool a server exposes, which is
         the only way to name tools that do not exist until the server starts.
+        Later refreshes may drop exact MCP names that disappeared and may
+        legitimately leave no tools enabled.
         """
         configured = settings.get("tools.allow")
         mcp_names = self.mcp.tool_names
@@ -174,6 +187,11 @@ class ToolRuntime(
                     selected.add(name)
                     continue
                 prefix = self._mcp_server_prefix(name)
+                if prefix is not None:
+                    server = prefix[len(TOOL_PREFIX) : -2]
+                    if server in self.mcp.server_names:
+                        selected.update(self.mcp.tool_names_for_server(server))
+                        continue
                 matches = {
                     candidate
                     for candidate in mcp_names
@@ -181,6 +199,11 @@ class ToolRuntime(
                 }
                 if matches:
                     selected |= matches
+                elif allow_empty and prefix is None and name.startswith(TOOL_PREFIX):
+                    # An exact MCP name can disappear between refreshes. It was
+                    # validated at startup, so drop it rather than treating a
+                    # live server's shorter tool list as a configuration typo.
+                    continue
                 else:
                     unknown.append(name)
             if unknown:
@@ -203,7 +226,7 @@ class ToolRuntime(
                 for name in allowed
                 if name in READ_ONLY_TOOLS or self.mcp.is_read_only(name)
             }
-        if not allowed:
+        if not allowed and not allow_empty:
             raise ConfigError(
                 "no tools are enabled; widen tools.allow or drop --read-only"
             )
@@ -214,7 +237,10 @@ class ToolRuntime(
         """Return the ``mcp__server__`` prefix named by a server-level entry."""
         if not name.startswith(TOOL_PREFIX):
             return None
-        body = name[len(TOOL_PREFIX) :].removesuffix("*").rstrip("_")
+        body = name[len(TOOL_PREFIX) :]
+        if body.endswith("*"):
+            body = body[:-1]
+            body = body.removesuffix("__")
         if not body or "__" in body:
             return None
         return f"{TOOL_PREFIX}{body}__"

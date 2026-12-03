@@ -73,6 +73,19 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(positioned.rows, ["> first", "... "])
         self.assertEqual((positioned.cursor_row, positioned.cursor_column), (1, 4))
 
+    def test_prompts_are_clamped_to_a_tiny_terminal(self) -> None:
+        buffer = InputBuffer("first\n", cursor=len("first\n"))
+
+        positioned = layout(
+            buffer,
+            2,
+            prompt="> ",
+            continuation="... ",
+        )
+
+        self.assertLessEqual(max(map(len, positioned.rows)), 1)
+        self.assertLessEqual(positioned.cursor_column, 1)
+
 
 class KeyReaderTests(unittest.TestCase):
     def test_line_feed_from_ctrl_enter_stays_a_newline(self) -> None:
@@ -88,14 +101,31 @@ class KeyReaderTests(unittest.TestCase):
         for sequence in ("\x1b[13;5u", "\x1b[13;2u", "\x1b[27;5;13~"):
             with self.subTest(sequence=sequence):
                 keys = _Keys()
-                source = iter(sequence)
-                with patch.object(
-                    keys,
-                    "_read_char",
-                    side_effect=lambda source=source: next(source),
+                remaining = list(sequence)
+                with (
+                    patch.object(
+                        keys,
+                        "_read_char",
+                        side_effect=lambda remaining=remaining: remaining.pop(0),
+                    ),
+                    patch.object(
+                        keys,
+                        "input_ready",
+                        side_effect=lambda remaining=remaining, **_: bool(remaining),
+                    ),
                 ):
                     kind, value = keys.read()
                 self.assertEqual((kind, value), ("newline", ""))
+
+    def test_lone_escape_is_ignored_without_blocking(self) -> None:
+        keys = _Keys()
+        with (
+            patch.object(keys, "_read_char", return_value="\x1b") as read,
+            patch.object(keys, "input_ready", return_value=False) as ready,
+        ):
+            self.assertEqual(keys.read(), ("key", "ignore"))
+        read.assert_called_once_with()
+        ready.assert_called_once_with(timeout=0.02)
 
     def test_windows_enter_uses_the_held_modifier(self) -> None:
         modifiers = {0x11: True, 0x10: False}
@@ -148,9 +178,20 @@ class KeyReaderTests(unittest.TestCase):
 
     def test_bracketed_paste_removes_both_markers(self) -> None:
         keys = _Keys()
-        source = iter("\x1b[200~first\nsecond\x1b[201~")
+        remaining = list("\x1b[200~first\nsecond\x1b[201~")
 
-        with patch.object(keys, "_read_char", side_effect=lambda: next(source)):
+        with (
+            patch.object(
+                keys,
+                "_read_char",
+                side_effect=lambda remaining=remaining: remaining.pop(0),
+            ),
+            patch.object(
+                keys,
+                "input_ready",
+                side_effect=lambda remaining=remaining, **_: bool(remaining),
+            ),
+        ):
             kind, value = keys.read()
 
         self.assertEqual(kind, "paste")

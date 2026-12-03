@@ -74,11 +74,13 @@ class FolderLibrary:
             text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
+        except UnicodeError:
+            return {}
         except OSError as exc:
             raise ConfigError(f"cannot read {self.path}: {exc}") from exc
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             # A truncated or hand-edited file must not break the sidebar; the
             # next write replaces it with a document this module can read.
             return {}
@@ -87,7 +89,10 @@ class FolderLibrary:
     def _save(self, data: dict[str, Any]) -> None:
         document = dict(data)
         document["version"] = _VERSION
-        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        try:
+            text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ConfigError(f"cannot serialize {self.path}: {exc}") from exc
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, temp_name = tempfile.mkstemp(prefix=".folders.", dir=self.path.parent)
@@ -95,7 +100,9 @@ class FolderLibrary:
             raise ConfigError(f"cannot write {self.path}: {exc}") from exc
         temp_path = Path(temp_name)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            with os.fdopen(
+                fd, "w", encoding="utf-8", errors="backslashreplace", newline="\n"
+            ) as handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -158,8 +165,12 @@ class FolderLibrary:
         assignments: dict[str, str] = {}
         for session_id, folder_id in bucket["assignments"].items():
             # An assignment whose folder was removed by hand is not a folder.
-            if isinstance(session_id, str) and folder_id in known:
-                assignments[session_id] = str(folder_id)
+            if (
+                isinstance(session_id, str)
+                and isinstance(folder_id, str)
+                and folder_id in known
+            ):
+                assignments[session_id] = folder_id
         return folders, assignments
 
     # -- reads ------------------------------------------------------------

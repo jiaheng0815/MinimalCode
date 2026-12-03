@@ -4,7 +4,7 @@
 
 MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少启动开销、交互层级和上下文浪费，不提供炫技式 TUI。
 
-当前版本：`1.11.2`。运行时依赖只有 `httpx2`（`deepseek_web` 协议额外需要可选的 `wasmtime`），Python 3.11–3.13。
+当前版本：`1.11.3`。运行时依赖只有 `httpx2`（`deepseek_web` 协议额外需要可选的 `wasmtime`），Python 3.11–3.13。
 
 ## 目录
 
@@ -15,6 +15,9 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 - [CLI 参考](#cli-参考)
 - [交互命令](#交互命令)
 - [工具](#工具)
+  - [MCP 服务器](#mcp-服务器)
+  - [图像理解](#图像理解)
+  - [实现要点](#实现要点)
 - [配置](#配置)
   - [同时使用多家 API](#同时使用多家-api)
   - [自定义接入点](#自定义接入点)
@@ -25,8 +28,10 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 - [桌宠集成（Clawd on Desk）](#桌宠集成clawd-on-desk)
 - [开发](#开发)
 - [项目结构](#项目结构)
+- [文档](#文档)
 - [升级指南](#升级指南)
 - [后续工作](#后续工作)
+- [许可证](#许可证)
 
 ## 特性
 
@@ -132,7 +137,7 @@ minimalcode --web --web-port 9000 --cwd D:\work\repo --provider deepseek -m deep
 - 「联网搜索」在两条路任一可用时出现：默认是任一 DeepSeek 接入点启用的 `web_tools`（本进程调用独立 Search/Fetch API，工具名是 `web_search` / `web_fetch`）；显式关闭 `web_tools` 后，当前聊天接入点若是 DeepSeek API，则可用服务端 `deepseek_web_search` / `deepseek_read_url`。「内容安全」只在当前聊天接入点是 `api.deepseek.com` 时出现，打开后发送 `safety_check.level: high`，命中风险时拒答。两者都不再可用时按钮直接隐藏，悬停提示原因，不会发出注定 400 的请求。
 - 输入框上方还有附件、OCR 与语音入口：附件走 Files API 上传，拿到的 `file_id` 随下一条消息交给模型按原始版式阅读（含文档里的图）；OCR 识别 PDF / Office / 图片里的文字后直接填进输入框；麦克风录一段话（前端自拼 16 kHz 单声道 WAV）转写成文字再发送；回答下方可以朗读。这些接口是独立的 HTTP 调用，所以当前对话换成别的厂家、而配置里仍有一个 DeepSeek API 接入点时，OCR / 语音 / 朗读照常可用（由那个接入点的 Key 与地址执行）；附件和内容安全因为要写在聊天请求里，仍然跟着当前接入点走。
 - `Enter` 发送、`Shift+Enter` 换行；回答按 SSE 流式追加。每次模型请求在页面上是一个独立段落，段内固定「思考 → 正文 → 工具」，所以工具循环的多轮不会把思考和正文各堆成一大块，正文也不会跑进思考区。思考块默认展开、刷新后仍然在，点标题（或聚焦后按 `Enter`/空格）折叠成「已思考（用时 N 秒）」，再点一次展开；折叠过一次之后新页面也跟着折叠，这个偏好只存在浏览器本地。
-- `--web-host` 默认只绑定 `127.0.0.1`，`Host`/`Origin` 不匹配的请求一律 403：页面能执行工具，所以不能被别的网页跨域驱动。确实要从别的机器访问时用 `--web-host 0.0.0.0`，并自己想清楚谁能打开这个端口。
+- `--web-host` 默认只绑定 `127.0.0.1`，`Host`/`Origin` 不匹配的请求一律 403：页面能执行工具，所以不能被别的网页跨域驱动。确实要从别的机器访问时用 `--web-host 0.0.0.0`；服务会自动生成随机 API 令牌并在启动时打印一次，浏览器用 `#token=<令牌>` 打开页面，令牌随后会从地址栏移除，所有 `/api/*` 请求都需要它。
 
 `--web` 不能和提示词、`--session`、`--continue` 一起用；`--read-only`、`--sandbox-*`、`--no-session`、`--provider`、`--model` 仍然生效（它们只决定页面启动时的初始状态）。
 
@@ -468,6 +473,7 @@ minimalcode config add-provider my-gateway `
 |---|---|---|
 | `deepseek` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1`（Responses） |
 | `deepseek-anthropic` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/anthropic`（Anthropic Messages） |
+| `deepseek-web` | `DEEPSEEK_WEB_TOKEN` | `https://chat.deepseek.com`（`deepseek_web` 协议，网页版对话，需可选 wasm） |
 | `openai` | `OPENAI_API_KEY` | `https://api.openai.com/v1`（Responses） |
 | `anthropic` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com/v1`（Anthropic Messages） |
 | `google` | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` |
@@ -614,7 +620,7 @@ minimalcode --anthropic-env
 - `AGENTS.md` / `CLAUDE.md` / `SYSTEM.md` 会进入系统提示词，并在每次运行开始前重新读取（文件不存在则跳过）。解析后的文件必须仍位于声明它的目录中，指向目录外的符号链接会被忽略，避免把工作区外文件带进模型上下文。`/summary` 写入 `AGENTS.md` 的路径同样经过这层校验。
 - `web_fetch` 默认由本进程请求 `web_tools.base_url`；关闭 `web_tools` 并启用 `server_tools` 后才改为 provider 服务端抓取。该地址及其凭据属于可信配置，不要指向不可信或能访问敏感内网的服务。
 - `read_image` 同样受工作区限制，图片以 base64 data URL 内联发送，受 `max_image_bytes` 约束。请求由 MinimalCode 直接发往 `vision.base_url`（未设置时回退到供应商的 `base_url`），与主协议无关，因此该端点及其凭据属于可信配置。
-- 网页界面默认只绑定 `127.0.0.1`，并校验 `Host` / `Origin` 的主机名与端口。它能在工作区里执行工具，所以不要把 `--web-host` 改成 `0.0.0.0` 后暴露到不受信任的网络，也不要让反向代理改写这两个头。
+- 网页界面默认只绑定 `127.0.0.1`，并校验 `Host` / `Origin` 的主机名与端口。绑定非回环地址时会自动启用 API 令牌；整个页面能在工作区里执行工具，所以不要把 `--web-host 0.0.0.0` 暴露到不受信任的网络，也不要让反向代理改写 `Host` / `Origin` 或记录带令牌的启动日志。
 
 ## 桌宠集成（Clawd on Desk）
 
@@ -672,6 +678,7 @@ python main.py -p "inspect this repository"
 ```text
 minimalcode/
 ├── cli.py           # 参数解析、管理命令、交互循环
+├── __main__.py       # `python -m minimalcode` 入口
 ├── agent.py         # 工具循环、用量统计、上下文压缩
 ├── subagent.py      # 子代理的子进程构造与深度限制
 ├── provider/        # OpenAI Chat / Responses 与 Anthropic Messages 客户端
@@ -679,6 +686,8 @@ minimalcode/
 │   ├── chat.py      #   Chat Completions 载荷、流与解析、推理回传
 │   ├── responses.py #   Responses 载荷、事件流与解析
 │   ├── anthropic.py #   Anthropic Messages 载荷、流与解析
+│   ├── anthropic_env.py # Claude Code 风格 `ANTHROPIC_*` 环境变量（--anthropic-env）
+│   ├── deepseek_web.py  # DeepSeek 网页版载荷、proof of work、文本工具协议
 │   ├── transport.py #   HTTP 请求建立与连接重试
 │   ├── common.py    #   usage / 内容 / 参数归一化
 │   ├── server_tools.py  # 服务端联网块的解析、展示归一与 read_link 回传
@@ -709,6 +718,7 @@ minimalcode/
 │   └── audit.py     #   拒绝与运行记录
 ├── highlight/       # 流式 Markdown 渲染
 │   ├── markdown.py  #   增量渲染状态机
+│   ├── thinking.py  #   推理文本的 `h6` 样式标题
 │   ├── code.py      #   围栏代码着色
 │   ├── sanitize.py  #   终端控制序列清理
 │   ├── color.py     #   ANSI 能力探测
@@ -750,234 +760,28 @@ minimalcode/
 
 ## 升级指南
 
-每个版本都保持向后兼容：1.x 内没有删除公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema。下面按从新到旧排列，只列升级时需要留意的行为变化；逐条明细见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.11.1 升级到 1.11.2
-
-1.11.2 修复 1.11.1 输入编辑器的两个回归，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema。
-
-- `Ctrl+Enter`（以及终端可识别的 `Shift+Enter`）重新插入换行；普通 `Enter` 仍提交消息。
-- 直接粘贴多行文本不会再在第一个换行处提前提交；无括号粘贴标记的终端也会继续收集后续行，`CRLF` 只产生一个换行。
-
-### 从 1.11.0 升级到 1.11.1
-
-1.11.1 修复 DeepSeek 联网工具在 Agent 工具循环中不可用的问题，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema。
-
-- DeepSeek 的 `deepseek_web_search` / `deepseek_read_url` 是 Chatbot 会话工具；MinimalCode 始终发送客户端函数工具，因此默认改为独立 Search/Fetch API。`deepseek` 与 `deepseek-anthropic` 预设重新带完整 `web_tools`，并把 `server_tools.enabled` 设为 `false`。
-- 已有配置不需要手改：只要 `web_tools.enabled: true`，即使旧文件还写着 `server_tools.enabled: true`，本版本也让 `web_search` / `web_fetch` 生效。若你曾显式关闭 `web_tools`，启动提示会说明如何切回 Agent 路径。
-- 独立 Search/Fetch 按成功请求计费，具体价格以 DeepSeek 定价页为准；网页端和服务端 Chatbot 工具不再被描述成免费的默认路径。
-- 终端长文本改用一个多行编辑缓冲区：自动换行或反斜杠续行后，退格到行首会移到上一行末尾，不再卡在下一行第一个字符前。
-- 未写 `--sandbox` / `--no-sandbox` 时不再覆盖 `settings.json` 里的 `sandbox.enabled`；显式参数仍然优先。
-
-### 从 1.10.1 升级到 1.11.0
-
-1.11.0 只新增能力，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有的 `settings.json` 不需要改动。
-
-- 新增本地预设 `ninfer`：免密钥、`http://localhost:8080/v1`、262144 上下文、默认 `thinking: xhigh`。用法和其它本地服务一样，需要显式给出模型：`minimalcode --provider ninfer -m <模型>`，或在交互里 `/model ninfer/<模型>`。`/model` 不带参数时会把它列进「无需密钥」的可用供应商。
-- 新增配置键 `providers.<name>.thinking`：让单个接入点固定默认推理强度。`ninfer` 用它把默认值设成 `xhigh`；你现有的供应商都没写这个键，所以仍按顶层 `thinking`（默认 `high`）运行。`--thinking` 与 `/effort` 的优先级更高，随时可以覆盖。
-- 端口 8080 与网页界面的默认端口 8090 不冲突；真要同时跑，`--web-port` 换个端口即可。
-
-### 从 1.10.0 升级到 1.10.1
-
-1.10.1 把默认配置里最后的按次计费端点清掉了，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema。
-
-- 预设不再带 `web_tools`：`deepseek` 与 `deepseek-anthropic` 里那块独立 Search/Fetch API（5 元/千次成功请求，`base_url` 指向 `/v1/tools`）已整块移除。`minimalcode init` 生成的 `settings.json` 与 `config show` 都不会再出现付费端口。
-- 联网只剩一条默认路径：`server_tools.enabled: true` 声明 `deepseek_web_search` / `deepseek_read_url`，搜索与抓取都在 DeepSeek 服务端完成，只计模型 token，没有按次费用。网页端「联网搜索」开关照旧可用。
-- 你现有的 `settings.json` 如果还留着那段（早期 `init` 写入了完整模板），把整个 `web_tools` 块删掉即可。留着也安全：`enabled: false` 的块不会发出任何请求、不产生费用，也不会在启动时提示。
-- 真想用独立 Search/Fetch API 时仍然可以，但要自己写完整块并设 `enabled: true`，同时把 `server_tools.enabled` 设成 `false`。少写任何一个路径键都会被明确拒绝，不会半启用后偷偷计费。
-- 顺带修掉 1.10.0 的一处预设残缺：`deepseek-anthropic.web_tools` 在删重复 `base_url` 时丢了 `search_path`，若打开该块会因缺路径报错；这块现在已随付费端点一起移除。
-
-### 从 1.9.0 升级到 1.10.0
-
-1.10.0 只新增能力，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有的 `settings.json` 不需要改动。下面的变化都是把原本会失败或静默的事说清楚：
-
-- DeepSeek 专属能力可以来自另一个接入点：配置里只要有带 Key 的 `api.deepseek.com` provider（默认预设 `deepseek` / `deepseek-anthropic`），即使当前对话跑在 OpenAI、Ollama 或自定义网关上，OCR、语音识别、朗读与独立 Search/Fetch API 仍由它执行；服务端工具、文档、内容安全、会话标题仍要求当前接入点是 DeepSeek API。CLI 与网页端同一套判定（`minimalcode/deepseek.py` 的 `feature_source()`），切换供应商不再把这些工具一起丢掉。详见[同时使用多家 API](#同时使用多家-api)。
-- 自定义接入点：新增 `minimalcode config add-provider` 与网页端「自定义 API…」，只新增 `providers.<name>` 块，不改内置预设、不改其它键。远程接入点必须带 Key，本地服务可以留空。详见[自定义接入点](#自定义接入点)。
-- Chat 工具循环补上推理：模型带 `tool_calls` 的助手消息会把本轮 `reasoning_content` 存进会话并在下一次请求回传（DeepSeek 的要求，缺了它思考模型会重复或推翻自己的计划）；已经结束的回答仍然不保留，避免把上一轮的推理塞进新请求。Anthropic Messages 的签名块回传逻辑不变。
-- 修掉 1.9.0 遗留的几处：`/model` 与 `/new` 重建工具运行时会带上当前 provider 的 `server_tools`；`server_tools.enabled: false` + `web_tools.enabled: true` 时「联网搜索」按钮不再隐藏；`_apply_switches()` 不再重复执行开关，也不会在切换失败时改动旧 agent；`defaults.json` 里重复的 `web_tools.base_url` 已删除。
-
-### 从 1.8.1 升级到 1.9.0
-
-1.9.0 只新增能力，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有的 `settings.json` 不需要改动。但**联网的默认路径变了**，这部分值得看一眼。
-
-- 联网默认改走服务端工具：`deepseek` 与 `deepseek-anthropic` 预设的 `server_tools.enabled` 默认 `true`，模型在回答前直接调用 `deepseek_web_search` / `deepseek_read_url`，搜索与抓取都在 DeepSeek 服务端完成，只计模型 token。此时本地的 `web_search` / `web_fetch` 不再出现在工具列表里，`--read-only` 与 `tools.allow` 里的这两个名字仍然有效（不会误报未知工具），只是不生效。
-- 独立的 Search/Fetch API 变成可选 fallback：`web_tools.enabled` 的预设默认值从 `true` 改成 `false`（5 元/千次成功请求）。你的 `settings.json` 里如果显式写了 `web_tools.enabled: true`，行为不变、也不会被改写，只是启动时会打印一行提示告诉你这条路径按次计费；想换回新默认就把它设成 `false`。
-- 两条路互斥：`server_tools` 生效时，恢复的旧会话或模型误调本地 `web_search` / `web_fetch` 会被 `dispatch` 拒绝并说明原因，一轮里不会同时产生两种计费。确实想用独立 API 时把 `server_tools.enabled` 设成 `false`，同时打开 `web_tools.enabled`。
-- 网页端「联网搜索」开关现在驱动服务端工具：打开后下一次请求才声明它们，摘要与压缩请求永不联网。状态里新增 `web_search_mode`（`server` / `local` / `off`）与 `web_search_available`。
-- 非 `api.deepseek.com` 的接入点（含 `deepseek-web` 协议）不声明、也不接受这些服务端工具，网页上的相关按钮直接隐藏并给出原因。
-
-### 从 1.8.0 升级到 1.8.1
-
-1.8.1 只修缺陷，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有的 `settings.json` 不需要改动。
-
-- 网页刷新后思考过程不会消失：思考块默认展开，标题就是折叠/展开的开关（鼠标点击、聚焦后按 `Enter` 或空格都可以），偏好存在浏览器 `localStorage` 的 `minimalcode-thinking-collapsed` 里，换浏览器或清掉本地存储会回到默认展开。
-- 网页服务端对 `Origin` 的校验从「主机名是回环就放行」收紧为「主机名和端口都要与 `Host` 一致」。用 `http://localhost:8090/` 或 `http://127.0.0.1:8090/` 打开页面都不受影响；用反向代理或改了端口映射访问时需要保持一致。
-- `minimalcode sessions` 与网页侧边栏的文件格式没变，`webui/thinking.json`、`webui/folders.json` 仍然是 `version: 1`，旧的记录可以继续读。
-
-### 从 1.7.0 升级到 1.8.0
-
-1.8.0 只新增能力，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有的 `settings.json` 不需要改动。
-
-- 新增 `--web`、`--web-host`、`--web-port`；不加 `--web` 时终端行为完全不变。
-- 网页设置面板只写 `provider`、`model` 与 `providers.<供应商>.{protocol,model,api_key}` 这几个键，其余配置保持原样。
-- 想换 API 格式而不换厂家时，直接改 `providers.<供应商>.protocol`（`openai_chat` / `openai_responses` / `anthropic_messages` / `deepseek_web`）即可，`base_url` 不会被改动。
-
-### 从 1.6.0 升级到 1.7.0
-
-1.7.0 只新增能力，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema。已有的 `settings.json` 不需要改动：没有 `media` 块时不会创建媒体客户端，也不会给模型多出任何工具。
-
-- OCR / 语音识别 / 语音合成 / 文档解析由 `providers.<供应商>.media` 开启。内置 `deepseek` 预设已经配好四个路径，用自己的端点时把 `base_url` 与各 `*_path` 指过去即可；少写一个路径就等于关掉那项能力。
-- 会话标题：DeepSeek 预设默认开启 `session_title.enabled`。标题会多花最多 5 秒（只在会话第一个请求上），不想要就设成 `false`。`minimalcode sessions` 输出多一列标题，JSON 多一个 `title` 键。
-- 用户元信息：`reminder` 默认开启，但只有 provider 预设里写了 `latest_reminder: true` 的端点才会真正发送（内置预设里只有 `deepseek-anthropic`）。所在地默认留空，按需填 `reminder.location` 与 `reminder.language`。
-- 内容安全默认仍是 `"safety_check": {"level": "low"}`（与不传一致）。对外提供服务时改成 `high`，拒答会以「回合提前结束」上报。
-- 网页搜索现在会按 `rerank_score` 排序并去重，启用 `min_rerank_score`（例如 `1.5`）可以过滤低质结果；默认 `0` 保留全部，只改变顺序与重复项。
-- 工具名新增 `ocr`、`transcribe`、`speech`。如果 `tools.allow` 是白名单，需要显式加上；`--read-only` 会保留前两个，`speech` 会写文件因此不被保留。
-
-### 从 1.5.4 升级到 1.6.0
-
-1.6.0 只新增能力，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema。已有的 `settings.json` 不需要改动：没有 `mcp` 块时行为与 1.5.4 完全一致，也不会启动任何额外进程。
-
-- 想接入 MCP 服务器时，在配置里加 `mcp.servers`。最简形式是一个 `stdio` 服务器：`{"mcp":{"servers":{"fs":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."]}}}}`。工具会以 `mcp__fs__<工具名>` 提供给模型。
-- 远程服务器用 `"transport": "http"`（streamable HTTP）或 `"sse"`（旧版 HTTP+SSE），配 `url` 和可选的 `headers`；`${VAR}` 在读取配置时展开，`config show` 会把 `headers`/`env` 里的值打码。
-- `stdio` 服务器默认只继承启动所需的基础环境变量。需要凭据时写进 `env`（例如 `{"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"}`），或设 `"inherit_env": true` 全量继承。
-- `tools.allow` 可以用 `mcp__<服务器>` 或 `mcp__<服务器>__*` 选择一台服务器的全部工具；`--read-only` 只保留服务器标注 `readOnlyHint: true` 的工具。
-- 用 `minimalcode mcp` 先验证配置（不消耗模型额度），交互中 `/mcp` 查看状态、`/mcp refresh` 重新发现工具。
-
-### 从 1.5.3 升级到 1.5.4
-
-
-1.5.4 只修 bug，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有配置无需改动。
-
-- 沙箱：`--` 被当成目录选项，`grep -rn . -- ~/.ssh`、`cp -a -- ~/.ssh /tmp` 能列出或复制整个凭据目录；组合短选项 `-ec`/`-xc` 后面的引号内容不被扫描；`pwsh -EncodedCommand` 的 base64 载荷不解码；POSIX 下 `cat \.env` 的反斜杠转义不还原。这四处都已堵上，`--home=<dir>` 这类合法的目录选项写法继续放行。
-- 沙箱网络策略：`curl -X POST` 的 `-X` 被当成 `-x` 代理，指向白名单主机的请求会被拒绝；`python -c "…os.system('curl …')"` 这类进程启动器在 `deny` 下没被拦住；`npm run install`、`yarn run install` 这类同名脚本被误判成安装。
-- 工具：`edit` 的 `lines_added` 在含 U+2028/U+2029 的补丁上多算行；`append_file` 在目标文件没有行尾符时把 CRLF 载荷改写成 LF；`write` 会报告 `line_ending: none` 却写入 CRLF。
-- provider：Responses 协议把一次工具调用解析成两次（工具会执行两遍）；非流式请求返回 SSE 时思考增量丢失；空的 `finish_reason` 让已完成的回答被标记为未完成。
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.5.2 升级到 1.5.3
-
-1.5.3 只修 bug，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有配置无需改动。
-
-- 沙箱：`Get-Content -Path:.env` 这类用冒号粘值的 PowerShell 写法绕过了敏感路径检查；现在 `-Path:值` / `-LiteralPath:值` 里的值同样参与判定。
-- 沙箱：转义引号会让引号配对翻转，`printf "a\"b"; cat .env` 和 ``Write-Output "a`"b"; curl …`` 都被当成「后面全是引号内数据」，于是读出明文或直接出网。现在按 POSIX 与 PowerShell 两种转义各分析一遍并合并结果，只会多报不会漏报。
-- 沙箱：行尾续行符会把命令名拆成两段（`cur\` 换行 `l`），`curl` 因此不再被识别；续行符现在先被合并。
-- 沙箱网络策略：`npm --loglevel verbose install x` 这类「未知选项 + 独立取值」会把真正的子命令顶到第二位，`deny` 下直接放行；现在会继续探测后面的位置。
-- 沙箱审计：`https://<token>@host` 这种只有用户名、没有冒号的凭据，以及 `AWS_SECRET_ACCESS_KEY=…` 这种关键字带后缀的键，之前以明文写进拒绝记录；现在都会被脱敏。
-- `grep`：CRLF 文件上 `$` 锚点在 ripgrep 与 Python 回退之间结果相反；`^` 锚点在带 UTF-8 BOM 的文件上永远不匹配，BOM 还会进入结果文本；超过 `tools.max_file_bytes` 的文件在两种引擎下行为不一致。现在两边都用 `--crlf`、`utf-8-sig` 和同一套大小上限，显式搜索超大文件会得到明确的错误而不是空结果。
-- `shell`：PowerShell 块注释 `<# … #>` 里的 `<<EOF` 被当成 bash heredoc，合法命令被拒绝执行。
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.5.1 升级到 1.5.2
-
-1.5.2 新增 `deepseek_web` 协议和 `deepseek-web` 预设，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，已有配置无需改动。要使用网页版协议才需要额外安装 `minimalcode[deepseek-web]`（wasmtime），并把浏览器 localStorage 里的 `userToken` 放进 `DEEPSEEK_WEB_TOKEN`。
-
-- 新增 `protocol: "deepseek_web"`：直连 chat.deepseek.com 的网页接口，用本机的 wasmtime 解 `x-ds-pow-response` 工作量证明（挑战前缀为 `<salt>_<expire_at>_`，模块的 `status` 非零表示成功）；工具以文本块形式发给模型再解析回来，因此这条链路不需要函数调用支持。
-- 认证用 `Authorization: Bearer <userToken>`；`DEEPSEEK_WEB_COOKIE` / `cookie` 只是可选的 WAF 兼容项，缺失不会报错。`-m` / `/model deepseek-web/<mode>` 选的 `model_type` 不再被预设的 `default` 覆盖，`Authorization` 里重复的 `Bearer` 前缀会被去掉。
-- 会话 id 从 `biz_data.id` 读取（旧结构 `biz_data.chat_session.id` 仍兼容），补全请求带上 `stream: true` 和 `client_stream_id`，否则服务端只回一整段非 SSE JSON。
-- 网页版流式回复按片段增量去重，思维链与答案分别投递，`response/content` 补丁同样计入正文；无标记的裸 JSON 只有带参数键时才当作工具调用，普通 JSON 回答原样显示，解析失败的参数会让模型自我纠正而不是把原文塞进工具参数。
-- `tool_mode`、`cookie`、`cookie_env`、`model_type`、`web_search`、`pow_wasm_path`、`tool_parse_retries` 是新增的供应商键；`web_search` 与其它布尔键一样参与占位符展开和类型校验，`config show` 会脱敏内联的 `cookie`。
-- `transport` 的响应读取现在把裸 `OSError`/TLS 错误也归入 `ProviderError`，握手请求（会话创建、挑战获取）沿用连接重试，但重试仍不覆盖已开始生成的补全。
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.5.0 升级到 1.5.1
-
-1.5.1 没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，升级不需要改代码；`minimalcode.shell.MAX_TIMEOUT_SECONDS` 是新增常量。这一版修的是 1.5.0 里仍然存在的口径不一致，其中几条会改变日常命令的结果：
-
-- 引号不再能绕过敏感文件检查：`type ".env"`、`Get-Content '.ssh/id_rsa'` 与不加引号时一样被拒绝；`minimalcode --home <目录>` 这类“长选项 + 目录名”不算读凭据，子代理不会再被自己的配置目录挡住。
-- 网络门禁补上四种写法：`curl -xhost:port`（粘连代理）、`\\?\UNC\host\share`（扩展长度 UNC）、直接把 `(New-Object Net.WebClient).DownloadString(...)` 输入 shell、以及 `py -3 -c` / `python3.12 -c` 的内联脚本。`allowlist` 下这些目标同样参与主机比对。
-- 审计记录里带引号的 `-b` / `-H` / `--header` 值现在也被脱敏，`/status` 的 `recent_denials` 不再是凭证明文副本。
-- Chat 工具调用的分片不再截断或串包：`id` 只随首片发送时的续片归入同一调用，服务端复用 `index` 时的续片跟随新调用。每次连接尝试也受 `timeout_seconds` 剩余预算约束。
-- `edit` 越界提示只显示前 40 行，`write` 覆盖超过 `tools.max_file_bytes` 的既有文件会明确报错，`grep(path=<单个文件>, glob=…)` 在有无 `rg` 时结果一致，`subagent` 回报的超时不再超过实际的 3600 秒上限。
-- 管道与子代理的文本固定走 UTF-8（子进程设 `PYTHONUTF8=1`），`settings.json` 里 `thinking` 大小写不敏感，交互模式以 `/` 开头的多行粘贴会发给模型而不是被当成未知命令丢弃。
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.4.3 升级到 1.5.0
-
-1.5.0 没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，升级不需要改代码；`SandboxPolicy` 多了一个只读属性 `isolates_network`。这一版把此前几处“工具拦截、shell 放行”的口子堵上，其中一些会改变日常命令的结果：
-
-- `shell` 命令现在也受敏感文件策略约束。未加引号的 `.env`、`~/.ssh/id_rsa`、`.git/config` 等路径会被拒绝并记入审计，`cmd /c "type .env"` 这类引号内的内联命令同样会被扫描。这条规则在沙箱关闭（包括默认配置）时仍然生效，因为 `read` / `write` 本来就拒绝这些路径；需要放行时设 `sandbox.allow_sensitive_files: true`。`git commit -m "document .env"` 这种引号内的文字不会被误判。
-- 敏感名单新增 `.envrc`、`secrets.yaml` / `.yml` / `.toml`、`credentials.yaml` / `.yml` / `.toml` 与 `.git/config`，`grep` / `find` 也不再返回它们。`secrets.py`、`credentials.py` 仍可读写。
-- 使用 `bwrap` / `firejail` / `sandbox-exec` / `docker` 后端时，`allowlist` 现在与 `deny` 一样隔离网络：容器无法执行主机白名单，此前它把后端进程整个放行，只剩字符串门禁。需要在容器里联网就改用 `allow`。
-- 解析器会先按空行组装多行 `data:` 事件再解析，跨行长 JSON 不再被丢弃；省略 `index` 的并行工具调用按 `id` 归位，不再串包；`arguments` 以对象形式到达时覆盖已收到的片段。
-- 非 UTF-8 的 Windows 控制台输出按当前控制台/OEM 代码页解码，不再整段变成 `�`。
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.4.2 升级到 1.4.3
-
-1.4.3 是缺陷修复版本，没有新增或删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，升级不需要改代码。修复集中在安全闸门与搜索，其中几处会改变出错场景下的结果，需要留意：
-
-- 沙箱网络策略补上四种此前完全看不见的写法：`env -S 'curl …'` / `--split-string`（该选项的值本身就是命令，旧版把它当普通选项值跳过）、`py -3 -m pip install …` / `python -mpip install …` / `python -m pip3 install …`（Windows 的 `py` 启动器与紧贴拼写）、PowerShell 内联的 `(New-Object Net.WebClient).DownloadString/DownloadFile`，以及 `\\host\share` 形式的 UNC 路径（SMB，不出现任何客户端名或 URL）。`deny` 下这些命令现在会被拒绝；`allowlist` 下 UNC 主机也会参与比对。
-- 审计脱敏覆盖紧贴标志的凭据：`curl -uadmin:pw`、`--user=admin:pw`、`mysql -phunter2` 此前以明文写入拒绝记录，现在被标记为 `<redacted>`。`docker run -p 8080:80` 这类普通端口映射不受影响。
-- `write` 保留文件原有的 UTF-8 BOM（此前只有 `edit` 保留，重写会静默改变整个文件的编码）。
-- 校验器自身跑不起来（ruff 配置损坏、超时、工具缺失）时不再算作“内容有错”，新建的 Python 文件不会被回滚删除，改为在 `warnings` 里报告。
-- `grep` / `find` 的 `glob` 现在按搜索根锚定：`find("deep/*.py", path="sub")`、`grep(..., glob="src/*.py")` 此前在装有 `rg` 时返回空结果（无 `rg` 的 Python 回退却能找到），模型会把“没找到”当成事实。含多次 `{a,b}` 的花括号展开也加了上限，不再指数级挂死。
-- `grep` 结果不再被行内换页符、U+2028 或孤立 CR 切断并丢弃尾部文本。
-- 供应商重试受 `timeout_seconds` 约束：此前连接退避会跑完整轮（1 秒超时实际可耗约 55 秒）。
-- 兼容 Anthropic 的网关用 `data: [DONE]` 收尾时按正常结束处理，完整回答与工具调用不再被判为 `incomplete` 丢弃。
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.4.1 升级到 1.4.2
-
-1.4.2 是缺陷修复版本，没有新增或删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，升级不需要改代码。修复覆盖安全闸门、工具循环、文件编辑、渲染与协议解析，其中几处会改变出错场景下的结果，需要留意：
-
-- 沙箱网络策略更准也更严。内联命令现在按词边界切片，`sh -c "curl …" arg0`、`pwsh -Command "iwr …" x` 这类带尾随参数的写法不再漏检；PowerShell 的 `-ec` / `-e` / `-en` 等 `-EncodedCommand` 缩写会解码检查；`npx` / `bunx` 与 `curl.cmd` / `wget.ps1` 计入联网命令；嵌套层数超出预算按 fail-closed 处理。反方向的误报也修掉了：`bash -c "rm -f ./curl"` 这类引号内提到命令名的普通命令不再被拒绝。用 `allowlist` 时可能发现此前被放行的命令现在被拒，那正是修复的目标。
-- `tools.max_parallel` 或 `subagent.max_parallel` 设为 1 时，一组相邻工具调用现在会逐个全部执行；此前只执行第一个，其余既没执行也没有工具结果，下一轮请求会把未配对的 `tool_call` 发给供应商。
-- 文件工具：`edit` 保留 UTF-8 BOM、拒绝 NUL 字节，替换没有尾随换行的末行时按文件主导换行补丁。
-- 会话：`--session` 指向用户自己的目录时不再改动该目录权限；末行缺少换行的会话文件会先补换行再追加；含孤立代理对的内容转义写入而不是让追加失败。
-- 显式把 `shell.path` 配成 `cmd.exe` 现在直接报错；docker 后端拒绝 PowerShell 命令，而不是把它交给 `/bin/sh` 静默误执行。
-- `/summary` 走工具策略写 `AGENTS.md`，在 `--read-only` 或 `tools.allow` 未放行 `write` 时会被拒绝。
-
-详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.4.0 升级到 1.4.1
-
-1.4.1 是缺陷修复版本，同时补了两个工具，没有删除任何公开名字、CLI 参数、配置键、JSON 字段或工具 schema，升级不需要改代码。新增 `read_range`（按行号读取窗口）与 `append_file`（EOF 追加，保留既有换行风格），`edit` 增加行号参数：`path` + `new_text` 是必填项，`old_text` 作为精确文本兜底保留，两者不能混用。`write` / `edit` / `append_file` 写入 Python 文件后会运行 `py_compile`，装有时再跑 `ruff`，出现新诊断就回滚。可观察的行为变化都是修正错误行为：`read` 结果多出 `line_ending` 字段；`settings.json` 只保存用户改过的键，升级后新增的默认值不再被旧文件里的全量副本掩盖；`--read-only` 的只读集合包含 `read_range`。其余修复（沙箱网络策略识别、搜索窗口、渲染状态、流式工具调用、配置脱敏）只改变出错场景下的结果。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.3.2 升级到 1.4.0
-
-1.4.0 没有删除任何公开名字、CLI 参数、配置键、JSON 字段或工具 schema，升级不需要改代码。新增的是五个可选项：`--read-only`、`tools.allow`、`tools.max_parallel`（相邻只读工具并发数）、供应商的 `prompt_cache`，以及压缩后重写会话文件。可观察的行为变化只有三处，且都是修正错误行为：`read` 遇到非 UTF-8 内容时会在结果里带 `warnings` 字段（此前只返回 U+FFFD 且没有任何提示），UTF-8 BOM 不再显示为第一行的 `\ufeff`；被 `tools.allow` / `--read-only` 禁用的工具既不出现在工具定义里，直接调用也会返回错误；压缩后的大会话文件会被原子重写为「meta + 压缩状态」，此前同一段历史在文件里保存两份并整段重放。`read` 的常规结果多出一个只在出错时出现的 `warnings` 键，`/status` 多出 `read_only` 与 `tools` 两个字段。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.3.1 升级到 1.3.2
-
-1.3.2 是缺陷修复版本，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，升级不需要改代码。可观察的行为变化都是修正错误行为：`grep` / `find` 现在隐藏全部敏感路径（此前开启 ripgrep 时 `.env-prod`、`KEY.PEM`、`Secrets` 会漏出），并且不再读取 `RIPGREP_CONFIG_PATH`；两条搜索路径的 glob 统一按 ripgrep 语义匹配，`*` 不再跨目录、Windows 上不再忽略大小写；`write` 拒绝含 NUL 的内容；恢复会话时若记录的 provider 不在配置里会报错，而不是把历史发给另一个协议；Windows 不再自动选用 `C:\Windows\System32\bash.exe` 这个 WSL 启动器；压缩与 `/summary` 的 token 用量计入统计。其余修复（流式与非流式协议解析、超时预算、搜索截断、渲染状态、并发 subagent）只改变出错场景下的结果。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.3.0 升级到 1.3.1
-
-1.3.1 是缺陷修复版本，没有删除任何公开名字、CLI 参数、配置键、JSON 字段、会话格式或工具 schema，升级不需要改代码。可观察的行为变化只有两处，且都是修正错误行为：stdout 读取端提前关闭（`minimalcode ... | head`）现在按 `0` 退出，不再在 Windows 上打印 `error: [Errno 22] Invalid argument` 并以 `2` 退出；`--home` 写在管理命令前面时（`minimalcode --home DIR sessions`）按管理命令执行，不再把命令词当成提示词发给模型。其余修复（协议解析、压缩边界、搜索回退语义、沙箱网络识别、`trust_env` 布尔转换）都只改变出错场景下的结果。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.2 升级到 1.3
-
-1.3.0 没有删除任何公开名字、CLI 参数、配置键、JSON 字段或会话格式，升级不需要改代码。新增的是交互式剪贴板图片粘贴：空回车读取系统剪贴板里的图片，经供应商 `vision` 配置转成文字描述后随消息发送。可观察的行为变化有四处：JSON API 请求遇到 3xx 现在直接报错而不是跟随跳转（跳转会重发请求体与 `x-api-key` 等认证头）；新建文件按进程 umask 创建，不再固定 `0600`；`config set-model` 同时更新当前供应商的 `model`；恢复会话时沿用会话记录的供应商与模型，显式 `--provider` / `--model` 仍然优先。`requires-python` 收窄为 `>=3.11,<3.14`。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.1 升级到 1.2
-
-1.2.0 没有删除任何公开名字、CLI 参数、配置键或 JSON 字段，升级不需要改代码。新增的是：`anthropic_messages` 协议、`--anthropic-env`（与 `--provider` 互斥）、交互命令 `/model [供应商/模型]`，以及 `defaults.json` 里的 33 家托管供应商加 `ollama`、`lmstudio`、`vllm` 三个本地预设。预设走常规的默认值合并，已有 `settings.json` 里同名的供应商保留自己设置的键；因此对未改动配置的用户，唯一可见的差异是 `config show`、`minimalcode sessions` 和 `/model` 列表里多出了 `deepseek-anthropic` 与这些供应商。`/model` 只切换当前会话，不写回配置。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 1.0 升级到 1.1
-
-1.1.0 没有删除任何公开名字、CLI 参数、配置键或 JSON 字段，升级不需要改代码。可观察的变化只有两处：系统提示会在每次运行开始时重新读取 `AGENTS.md` / `CLAUDE.md`（此前在进程启动时缓存一次），以及新增的交互命令 `/summary`（只在交互模式下可用，`-p` 一次性运行不受影响）。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 0.8 升级到 1.0
-
-1.0.0 是首个稳定版本。从 1.0 起，CLI 参数、配置键、JSON 输出字段、会话格式，以及 `tools`、`sandbox`、`provider`、`highlight`（1.6.0 起还有 `mcp`）的 `__all__` 公开面在 1.x 内保持兼容。0.8 → 1.0 没有删除公开名字或 CLI 参数，但修复项里有两处可观察行为变化：`--json` 的 `usage` 改为本次运行（累计值在 `session_usage`），`import-pi` 默认不再复制 API key。详见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 从 0.6 升级到 0.7
-
-0.7.0 把 `tools`、`sandbox`、`provider`、`highlight` 四个大模块拆成了包，并在发布前移除了拆包过程中临时保留的旧名字回退。CLI、配置和工具行为没有变化；只有直接导入内部名字或 patch 内部函数的代码需要迁移：
-
-- `minimalcode.tools`、`minimalcode.sandbox`、`minimalcode.provider`、`minimalcode.highlight` 现在只导出各自 `__all__` 中的公开名称，未知名字直接抛 `AttributeError`。
-- 私有 helper 改为从实现模块导入，例如 `minimalcode.tools.search.run_python_grep`、`minimalcode.sandbox.execution._posix_limits`、`minimalcode.highlight.palette._PALETTES`。
-- patch 目标要指向实际查找该名字的模块，例如 `minimalcode.tools.search_tools.shutil.which`、`minimalcode.provider.transport.time.sleep`、`minimalcode.highlight.color._supports_color`。
-
-完整对照表见 [docs/compatibility.md](docs/compatibility.md)。
-
-0.7 → 0.8 只补充文档与注释、补全供应商重试策略的测试，公开面与 0.7.0 一致，升级无需改代码。
+1.x 内保持向后兼容：没有删除公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema，所以升级通常只是重装一次（`python -m pip install -e .` 或 `pipx upgrade`），已有的 `settings.json` 与 `sessions/` 继续可用，不必重跑 `minimalcode init`。
+
+下面只列**升级后可能察觉到的行为变化**，按从新到旧排列；逐版本明细见 [docs/compatibility.md](docs/compatibility.md)，逐条修复见 [CHANGELOG.md](CHANGELOG.md)。
+
+| 版本 | 升级时留意 |
+|---|---|
+| 1.11.3 | 纯可靠性修复：网页输入框的修饰键、坏 JSON / 坏会话的容错、网页端切换失败回滚。直接升级。 |
+| 1.11.2 | 修复 1.11.1 的多行输入回归：`Ctrl+Enter` 与多行粘贴恢复，普通 `Enter` 仍然提交。 |
+| 1.11.1 | DeepSeek 预设重新启用 `web_tools`、把 `server_tools.enabled` 设为 `false`；两者都开时以 `web_tools` 为准（按成功请求计费）。省略 `--sandbox` / `--no-sandbox` 时不再覆盖 `sandbox.enabled`。 |
+| 1.11.0 | 新增 `providers.<名称>.thinking` 与免密钥 `ninfer` 预设；只有写了该键的供应商会改变默认推理强度。 |
+| 1.10.1 | 预设移除按次计费的 `web_tools` 块（1.11.1 又恢复）；残留的 `enabled: false` 块保持静默，不会产生请求或费用。 |
+| 1.10.0 | DeepSeek 的 HTTP 能力可以来自另一个接入点；Chat 工具消息回传 `reasoning_content`；切换供应商不再丢 OCR / 语音 / 联网工具。 |
+| 1.9.0 | 联网默认路径改为服务端 `server_tools`；显式写过 `web_tools.enabled: true` 的配置行为不变，但那是按次计费的路径。 |
+| 1.8.0 | 新增 `--web` 网页界面与 `webui` 包；不加该参数时终端行为完全不变。 |
+| 1.7.0 | 新增 `ocr` / `transcribe` / `speech` 与会话标题；白名单模式下需要自己把新工具名加进 `tools.allow`。 |
+| 1.6.0 | 新增 `mcp.servers`；没有 `mcp` 块时不启动任何进程或线程。 |
+| ≤ 1.5.4 | 逐版本都是新增能力或缺陷修复，不需要改动配置。 |
+
+两个例外值得单独看：
+
+- **`tools.allow` 是白名单时**，新版本新增的工具不会被自动放行。升级后如果发现某个工具消失，先看 `tools.allow` 里有没有它的名字（`--read-only` 的预设列表同理）。
+- **0.6 → 0.7 拆包**是唯一一次导入路径变化：`minimalcode.{tools,sandbox,provider,highlight}` 现在只导出各自 `__all__` 中的名字，私有 helper 改从实现模块导入，`unittest.mock.patch` 的目标要指向实际查找该名字的模块。完整对照表见 [docs/compatibility.md](docs/compatibility.md#import-migration)。
 
 ## 后续工作
 

@@ -12,7 +12,12 @@ from minimalcode.agent import Agent, estimate_text_tokens, estimate_tokens
 from minimalcode.config import load_settings
 from minimalcode.highlight import strip_ansi
 from minimalcode.prompt import SUMMARY_START, build_system_prompt
-from minimalcode.provider import ProviderError, ProviderReply, ToolCall
+from minimalcode.provider import (
+    OpenAICompatibleProvider,
+    ProviderError,
+    ProviderReply,
+    ToolCall,
+)
 from minimalcode.session import SessionStore
 from minimalcode.shell import detect_shell
 from minimalcode.tools import ToolError, ToolRuntime
@@ -224,8 +229,35 @@ class BadArgumentsProvider(ShellProvider):
         ]
 
 
-class TruncatedToolProvider(FakeProvider):
+class DeepArgumentsProvider(FakeProvider):
     def __init__(self) -> None:
+        self.name = "fake"
+        self.model = "fake-model"
+        self.context_window = 100_000
+        self.responses = [
+            ProviderReply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_deep",
+                        name="read",
+                        arguments='{"x":' * 20_000 + "0" + "}" * 20_000,
+                    )
+                ],
+                finish_reason="tool_calls",
+                usage={},
+            ),
+            ProviderReply(
+                content="done",
+                tool_calls=[],
+                finish_reason="stop",
+                usage={},
+            ),
+        ]
+
+
+class TruncatedToolProvider(FakeProvider):
+    def __init__(self, finish_reason: str = "length") -> None:
         self.name = "fake"
         self.model = "fake-model"
         self.context_window = 100_000
@@ -239,7 +271,7 @@ class TruncatedToolProvider(FakeProvider):
                         arguments='{"path":"partial.txt","content":"',
                     )
                 ],
-                finish_reason="length",
+                finish_reason=finish_reason,
             )
         ]
 
@@ -270,6 +302,108 @@ class FilteredReplyProvider(FakeProvider):
 
 
 class AgentTests(unittest.TestCase):
+    def test_responses_skips_new_and_historical_reminders(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            session = SessionStore(settings).create(
+                workspace, provider="fake", model="fake-model", save=False
+            )
+            history = [
+                {"role": "system", "content": "stored system"},
+                {"role": "latest_reminder", "content": "stale reminder"},
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "content": "answer"},
+            ]
+            for message in history:
+                session.append_message(message)
+            provider = RecordingProvider()
+            provider.protocol = "openai_chat"
+            provider.latest_reminder_enabled = True
+            agent = Agent(
+                settings=settings,
+                provider=provider,
+                session=session,
+                tool_runtime=ToolRuntime(settings, workspace, shell),
+                shell=shell,
+                quiet=True,
+                stream_output=False,
+            )
+            provider.protocol = "openai_responses"
+
+            self.assertIsNone(agent._reminder_message())
+            agent.run("continue")
+
+            self.assertEqual(len(provider.requests), 1)
+            request = provider.requests[0]
+            self.assertEqual(request[0]["role"], "system")
+            self.assertEqual(
+                request[1:],
+                [
+                    history[0],
+                    *history[2:],
+                    {"role": "user", "content": "continue"},
+                ],
+            )
+            self.assertEqual(session.messages[: len(history)], history)
+            self.assertEqual(
+                [message["role"] for message in session.messages],
+                [
+                    "system",
+                    "latest_reminder",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                ],
+            )
+
+    def test_supported_protocols_receive_new_reminders(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            for protocol in ("openai_chat", "anthropic_messages"):
+                with self.subTest(protocol=protocol):
+                    session = SessionStore(settings).create(
+                        workspace, provider="fake", model="fake-model", save=False
+                    )
+                    provider = RecordingProvider()
+                    provider.protocol = protocol
+                    provider.latest_reminder_enabled = True
+                    agent = Agent(
+                        settings=settings,
+                        provider=provider,
+                        session=session,
+                        tool_runtime=ToolRuntime(settings, workspace, shell),
+                        shell=shell,
+                        quiet=True,
+                        stream_output=False,
+                    )
+
+                    result = agent.run("hello")
+
+                    self.assertTrue(result.completed)
+                    self.assertEqual(len(provider.requests), 1)
+                    request = provider.requests[0]
+                    self.assertEqual(
+                        [message["role"] for message in request],
+                        ["system", "latest_reminder", "user"],
+                    )
+                    reminder, user_message = request[-2:]
+                    self.assertEqual(reminder["role"], "latest_reminder")
+                    self.assertTrue(reminder["content"])
+                    self.assertEqual(user_message, {"role": "user", "content": "hello"})
+                    self.assertEqual(
+                        [message["role"] for message in session.messages],
+                        ["latest_reminder", "user", "assistant"],
+                    )
+
     def test_a_burst_of_tool_calls_is_refused_without_executing_any(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -873,34 +1007,90 @@ class AgentTests(unittest.TestCase):
             self.assertIn("invalid arguments", tool_message["content"])
 
     def test_truncated_tool_call_is_not_executed(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            workspace = root / "workspace"
-            workspace.mkdir()
-            settings = load_settings(root / ".MinimalCode")
-            shell = detect_shell()
-            session = SessionStore(settings).create(
-                workspace,
-                provider="fake",
-                model="fake-model",
-                save=False,
-            )
-            agent = Agent(
-                settings=settings,
-                provider=TruncatedToolProvider(),
-                session=session,
-                tool_runtime=ToolRuntime(settings, workspace, shell),
-                shell=shell,
-                quiet=True,
-                stream_output=False,
-            )
+        for finish_reason in ("length", "incomplete"):
+            with (
+                self.subTest(finish_reason=finish_reason),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                root = Path(temp)
+                workspace = root / "workspace"
+                workspace.mkdir()
+                settings = load_settings(root / ".MinimalCode")
+                shell = detect_shell()
+                session = SessionStore(settings).create(
+                    workspace,
+                    provider="fake",
+                    model="fake-model",
+                    save=False,
+                )
+                agent = Agent(
+                    settings=settings,
+                    provider=TruncatedToolProvider(finish_reason),
+                    session=session,
+                    tool_runtime=ToolRuntime(settings, workspace, shell),
+                    shell=shell,
+                    quiet=True,
+                    stream_output=False,
+                )
 
-            result = agent.run("write it")
+                result = agent.run("write it")
 
-            self.assertFalse(result.completed)
-            self.assertFalse((workspace / "partial.txt").exists())
-            self.assertEqual(session.messages[-1]["role"], "tool")
-            self.assertIn("not executed", session.messages[-1]["content"])
+                self.assertFalse(result.completed)
+                self.assertFalse((workspace / "partial.txt").exists())
+                self.assertEqual(session.messages[-1]["role"], "tool")
+                self.assertIn("not executed", session.messages[-1]["content"])
+
+    def test_invalid_tool_call_ids_fail_before_any_tool_side_effect(self) -> None:
+        for ids in (("",), ("call_dup", "call_dup")):
+            with self.subTest(ids=ids), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                workspace = root / "workspace"
+                workspace.mkdir()
+                settings = load_settings(root / ".MinimalCode")
+                shell = detect_shell()
+                session = SessionStore(settings).create(
+                    workspace,
+                    provider="fake",
+                    model="fake-model",
+                    save=False,
+                )
+                provider = FakeProvider()
+                provider.responses = [
+                    ProviderReply(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id=call_id,
+                                name="write",
+                                arguments=json.dumps(
+                                    {
+                                        "path": "should-not-exist.txt",
+                                        "content": "nope",
+                                    }
+                                ),
+                            )
+                            for call_id in ids
+                        ],
+                        finish_reason="tool_calls",
+                    )
+                ]
+                agent = Agent(
+                    settings=settings,
+                    provider=provider,
+                    session=session,
+                    tool_runtime=ToolRuntime(settings, workspace, shell),
+                    shell=shell,
+                    quiet=True,
+                    stream_output=False,
+                )
+
+                with self.assertRaisesRegex(ProviderError, "empty|duplicate"):
+                    agent.run("write it")
+
+                self.assertFalse((workspace / "should-not-exist.txt").exists())
+                self.assertEqual(
+                    [message["role"] for message in session.messages], ["user"]
+                )
 
     def test_repair_keeps_tool_results_in_call_order(self) -> None:
         from minimalcode.agent import _repair_tool_history
@@ -1034,6 +1224,35 @@ class AgentTests(unittest.TestCase):
             tool_message = session.messages[2]
             self.assertEqual(tool_message["role"], "tool")
             self.assertIn("boom", tool_message["content"])
+
+    def test_deeply_nested_tool_json_becomes_a_tool_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            session = SessionStore(settings).create(
+                workspace,
+                provider="fake",
+                model="fake-model",
+                save=False,
+            )
+            agent = Agent(
+                settings=settings,
+                provider=DeepArgumentsProvider(),
+                session=session,
+                tool_runtime=ToolRuntime(settings, workspace, shell),
+                shell=shell,
+                quiet=True,
+                stream_output=False,
+            )
+
+            result = agent.run("read it")
+
+            self.assertTrue(result.completed)
+            self.assertEqual(session.messages[2]["role"], "tool")
+            self.assertIn("too deeply nested", session.messages[2]["content"])
 
     def test_compaction_finds_a_boundary_without_a_user_message(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1244,6 +1463,84 @@ class AgentTests(unittest.TestCase):
             [item.get("tool_call_id") for item in repaired if item["role"] == "tool"],
             ["a", "b"],
         )
+        calls = repaired[1]["tool_calls"]
+        self.assertEqual(
+            [call["function"] for call in calls],
+            [
+                {"name": "read", "arguments": "{}"},
+                {"name": "read", "arguments": "{}"},
+            ],
+        )
+
+    def test_repaired_tool_history_is_valid_on_every_protocol(self) -> None:
+        from minimalcode.agent import _repair_tool_history
+
+        repaired, changed = _repair_tool_history(
+            [
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_bad", "function": "read"},
+                        {
+                            "id": "call_good",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": '{"path":"README.md"}',
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_bad",
+                    "name": "read",
+                    "content": "bad",
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_good",
+                    "name": "read",
+                    "content": "good",
+                },
+            ]
+        )
+        self.assertTrue(changed)
+        calls = repaired[1]["tool_calls"]
+        self.assertTrue(all(isinstance(call["function"], dict) for call in calls))
+
+        provider = OpenAICompatibleProvider(
+            name="test",
+            config={"base_url": "https://provider.test/v1"},
+            model="model",
+            thinking="none",
+        )
+        self.addCleanup(provider.close)
+
+        chat_messages = provider._chat_payload(repaired, None)["messages"]
+        chat_calls = chat_messages[1]["tool_calls"]
+        self.assertTrue(all(isinstance(call["function"], dict) for call in chat_calls))
+
+        responses_input = provider._responses_payload(repaired, None)["input"]
+        response_types = [item.get("type") for item in responses_input]
+        self.assertEqual(response_types.count("function_call"), 2)
+        self.assertEqual(response_types.count("function_call_output"), 2)
+
+        _, anthropic_messages = provider._anthropic_messages(repaired)
+        assistant_blocks = anthropic_messages[1]["content"]
+        tool_ids = {
+            block["id"] for block in assistant_blocks if block.get("type") == "tool_use"
+        }
+        result_ids = {
+            block["tool_use_id"]
+            for message in anthropic_messages[2:]
+            for block in message["content"]
+            if block.get("type") == "tool_result"
+        }
+        self.assertEqual(tool_ids, {"call_bad", "call_good"})
+        self.assertEqual(result_ids, tool_ids)
 
     def test_compaction_makes_progress_after_a_long_tool_loop(self) -> None:
         """A tool loop with no user boundary must not re-summarize the summary."""

@@ -10,12 +10,44 @@ import httpx2
 
 from ..errors import ProviderError
 
+_MAX_SSE_EVENT_BYTES = 2 * 1024 * 1024
+
+
+def _json_structure_complete(text: str) -> bool:
+    """Cheaply reject partial JSON before invoking the recursive JSON parser."""
+    if not text.strip():
+        return False
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            stack.append(char)
+        elif char in "}]":
+            expected = "{" if char == "}" else "["
+            if not stack or stack[-1] != expected:
+                return False
+            stack.pop()
+    return not stack and not in_string
+
 
 def _is_json(text: str) -> bool:
     """Return True when ``text`` is a complete JSON value."""
+    if not _json_structure_complete(text):
+        return False
     try:
         json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return True
 
@@ -34,12 +66,15 @@ def iter_sse_data(lines: Iterable[str]) -> Iterator[str]:
     yielded before the next line is appended.
     """
     buffer = ""
+    buffer_size = 0
     for raw in lines:
         line = strip_sse_bom(raw).rstrip("\r\n")
         if not line.strip():
             if buffer:
-                yield buffer
+                event = buffer
                 buffer = ""
+                buffer_size = 0
+                yield event
             continue
         if not line.startswith("data:"):
             # `event:`, `id:`, `retry:`, and comments carry no JSON payload.
@@ -48,9 +83,18 @@ def iter_sse_data(lines: Iterable[str]) -> Iterator[str]:
         if not payload:
             continue
         if buffer and _is_json(buffer):
-            yield buffer
+            event = buffer
             buffer = ""
+            buffer_size = 0
+            yield event
+        payload_size = len(payload.encode("utf-8"))
+        next_size = buffer_size + payload_size + (1 if buffer else 0)
+        if next_size > _MAX_SSE_EVENT_BYTES:
+            raise ProviderError(
+                f"provider SSE event exceeded the {_MAX_SSE_EVENT_BYTES}-byte limit"
+            )
         buffer = f"{buffer}\n{payload}" if buffer else payload
+        buffer_size = next_size
     if buffer:
         yield buffer
 
@@ -143,7 +187,7 @@ def tool_arguments(value: Any) -> str:
         return "{}"
     try:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return "{}"
 
 
@@ -162,7 +206,7 @@ def decode_json_body(body: bytes) -> tuple[bool, Any]:
     """Attempt to decode a non-streaming response body."""
     try:
         return True, json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False, None
 
 

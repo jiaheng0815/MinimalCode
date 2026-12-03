@@ -33,6 +33,9 @@ HANDSHAKE_RETRY_ERRORS = (
     ConnectionError,
 )
 
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_ERROR_RESPONSE_BYTES = 4 * 1024
+
 
 class TransportMixin:
     """Open a provider response with connection and HTTP-status retries."""
@@ -49,7 +52,7 @@ class TransportMixin:
         """Yield SSE lines while enforcing the whole-stream deadline."""
         deadline = getattr(self, "_stream_deadline", None)
         for line in lines:
-            if deadline is not None and time.monotonic() > deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise ProviderError(
                     "provider stream exceeded timeout_seconds "
                     f"({self.timeout_seconds:g}s)"
@@ -69,27 +72,36 @@ class TransportMixin:
         """
         yield from self._checked_lines(response.iter_lines())
 
-    def _read_body(self, response: httpx2.Response) -> bytes:
-        """Read a response body under the same whole-request deadline.
+    def _read_body(
+        self,
+        response: httpx2.Response,
+        *,
+        limit: int | None = None,
+        deadline: float | None = None,
+    ) -> bytes:
+        """Read a response body under one cap and the whole-request deadline.
 
         ``response.read()`` is bounded only by the per-socket read timeout, so a
         server that keeps trickling a byte would hold a non-streaming request
-        open forever. Reading chunks and checking the deadline applies the
-        configured ``timeout_seconds`` to the whole body.
+        open forever. The shared reader applies both the configured byte cap and
+        the original absolute deadline to the whole body.
         """
-        deadline = getattr(self, "_stream_deadline", None)
-        chunks: list[bytes] = []
+        body_deadline = deadline
+        if body_deadline is None:
+            body_deadline = getattr(self, "_stream_deadline", None)
+        if body_deadline is None:
+            body_deadline = time.monotonic() + self.timeout_seconds
+        body_limit = _MAX_RESPONSE_BYTES if limit is None else limit
         try:
-            for chunk in response.iter_bytes():
-                if deadline is not None and time.monotonic() > deadline:
-                    raise ProviderError(
-                        "provider response exceeded timeout_seconds "
-                        f"({self.timeout_seconds:g}s)"
-                    )
-                chunks.append(chunk)
+            return httpclient._read_response_body(
+                response,
+                limit=body_limit,
+                deadline=body_deadline,
+                label="provider",
+                monotonic=time.monotonic,
+            )
         except (httpx2.HTTPError, OSError) as exc:
             raise ProviderError(f"provider response read failed: {exc}") from exc
-        return b"".join(chunks)
 
     def _post_json(self, url: str, payload: dict[str, Any]) -> bytes:
         """POST a small idempotent JSON request and return its body.
@@ -150,12 +162,17 @@ class TransportMixin:
                         f"({self.timeout_seconds:g}s)"
                     )
                     break
-                request = self._client.build_request(
-                    "POST",
-                    url,
-                    json=payload,
-                    timeout=httpx2.Timeout(remaining, connect=min(20.0, remaining)),
-                )
+                try:
+                    request = self._client.build_request(
+                        "POST",
+                        url,
+                        json=payload,
+                        timeout=httpx2.Timeout(remaining, connect=min(20.0, remaining)),
+                    )
+                except (RecursionError, TypeError, ValueError) as exc:
+                    raise ProviderError(
+                        f"provider request serialization failed: {exc}"
+                    ) from exc
                 response = self._client.send(request, stream=stream)
             except (httpx2.HTTPError, httpx2.InvalidURL, ValueError, OSError) as exc:
                 last_error = ProviderError(f"provider network error: {exc}")
@@ -183,8 +200,9 @@ class TransportMixin:
                 continue
             if 200 <= response.status_code < 300:
                 # The per-read timeout only bounds a single socket read; this
-                # deadline bounds the whole streamed generation.
-                self._stream_deadline = time.monotonic() + self.timeout_seconds
+                # original deadline bounds the whole streamed generation. Do
+                # not renew the budget after response headers arrive.
+                self._stream_deadline = deadline
                 return response
 
             status_code = response.status_code
@@ -199,8 +217,12 @@ class TransportMixin:
             # Headers must be read before the body is consumed and closed.
             retry_after = response.headers.get("Retry-After", "1")
             try:
-                body = response.read().decode("utf-8", errors="replace")[:2000]
-            except httpx2.HTTPError as exc:
+                body = self._read_body(
+                    response,
+                    limit=_MAX_ERROR_RESPONSE_BYTES,
+                    deadline=deadline,
+                ).decode("utf-8", errors="replace")[:2000]
+            except (httpx2.HTTPError, ProviderError) as exc:
                 body = ""
                 last_error = ProviderError(
                     f"provider network error while reading response: {exc}",

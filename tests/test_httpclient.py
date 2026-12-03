@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,10 +46,59 @@ class _JsonHandler(BaseHTTPRequestHandler):
         return
 
 
+class _ScriptedResponse:
+    def __init__(
+        self,
+        chunks=(),
+        *,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        error: BaseException | None = None,
+    ):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.chunks = chunks
+        self.error = error
+        self.closed = False
+        self.chunk_sizes: list[int] = []
+
+    def iter_bytes(self, chunk_size: int):
+        self.chunk_sizes.append(chunk_size)
+        yield from self.chunks
+        if self.error is not None:
+            raise self.error
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _ScriptedClient:
+    def __init__(self, outcomes, *, build_error: BaseException | None = None):
+        self.outcomes = list(outcomes)
+        self.build_error = build_error
+        self.sent = 0
+        self.stream_flags: list[bool] = []
+
+    def build_request(self, method, url, **kwargs):
+        if self.build_error is not None:
+            raise self.build_error
+        return {"method": method, "url": url, **kwargs}
+
+    def send(self, request, *, stream: bool):
+        self.sent += 1
+        self.stream_flags.append(stream)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
 class LoopbackDetectionTests(unittest.TestCase):
     def test_loopback_and_private_spellings(self) -> None:
         for url in (
             "http://127.0.0.1:11434/v1",
+            "http://127.1:11434/v1",
+            "http://2130706433:11434/v1",
             "http://localhost/v1",
             "http://localhost.:11434/v1",
             "https://app.localhost/v1",
@@ -64,6 +114,25 @@ class LoopbackDetectionTests(unittest.TestCase):
         ):
             with self.subTest(url=url):
                 self.assertFalse(is_loopback_url(url))
+
+    def test_socket_numeric_loopback_forms_bypass_proxies_without_dns(self) -> None:
+        hosts = ["127.1", "2130706433"]
+        try:
+            socket.inet_aton("0x7f000001")
+        except OSError:
+            pass
+        else:
+            hosts.append("0x7f000001")
+        with mock.patch(
+            "socket.getaddrinfo", side_effect=AssertionError("DNS must not be used")
+        ):
+            for host in hosts:
+                with self.subTest(host=host):
+                    url = f"http://{host}:11434/v1"
+                    self.assertTrue(is_loopback_url(url))
+                    self.assertFalse(
+                        resolve_trust_env(url, transport=None, configured=None)
+                    )
 
     def test_join_url_path_keeps_a_query_string(self) -> None:
         self.assertEqual(
@@ -197,6 +266,124 @@ class RetryPolicyTests(unittest.TestCase):
                 )
         finally:
             client.close()
+
+    def test_partial_body_disconnect_causes_exactly_one_attempt(self) -> None:
+        response = _ScriptedResponse(
+            [b'{"ok":'],
+            error=httpx2.RemoteProtocolError("connection dropped mid-body"),
+        )
+        client = _ScriptedClient([response])
+        with self.assertRaisesRegex(ToolError, "response read failed"):
+            post_json(
+                client,
+                "https://provider.test/v1/tools",
+                {},
+                label="web",
+                timeout=5,
+            )
+        self.assertEqual(client.sent, 1)
+        self.assertEqual(client.stream_flags, [True])
+        self.assertEqual(response.chunk_sizes, [64 * 1024])
+        self.assertTrue(response.closed)
+
+    def test_disconnect_before_headers_is_retried(self) -> None:
+        client = _ScriptedClient(
+            [
+                httpx2.RemoteProtocolError("disconnected before headers"),
+                _ScriptedResponse([b'{"ok":true}']),
+            ]
+        )
+        with mock.patch("minimalcode.httpclient.time.sleep") as sleep:
+            result = post_json(
+                client,
+                "https://provider.test/v1/tools",
+                {},
+                label="web",
+                timeout=5,
+            )
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(client.sent, 2)
+        sleep.assert_called_once()
+
+    def test_oversized_json_body_stops_at_the_cap_and_closes(self) -> None:
+        response = _ScriptedResponse([b"1234", b"5"])
+        client = _ScriptedClient([response])
+        with (
+            mock.patch("minimalcode.httpclient._MAX_JSON_RESPONSE_BYTES", 4),
+            self.assertRaisesRegex(ToolError, "4-byte body limit"),
+        ):
+            post_json(
+                client,
+                "https://provider.test/v1/tools",
+                {},
+                label="web",
+                timeout=5,
+            )
+        self.assertEqual(client.sent, 1)
+        self.assertTrue(response.closed)
+
+    def test_trickled_json_body_stops_at_the_absolute_deadline(self) -> None:
+        clock = [0.0]
+
+        def chunks():
+            yield b"{"
+            clock[0] = 2.0
+            yield b"}"
+
+        response = _ScriptedResponse(chunks())
+        client = _ScriptedClient([response])
+        with (
+            mock.patch(
+                "minimalcode.httpclient.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            self.assertRaisesRegex(ToolError, "absolute deadline"),
+        ):
+            post_json(
+                client,
+                "https://provider.test/v1/tools",
+                {},
+                label="web",
+                timeout=1,
+                deadline=1.0,
+            )
+        self.assertEqual(client.sent, 1)
+        self.assertTrue(response.closed)
+
+    def test_oversized_error_body_uses_the_small_cap(self) -> None:
+        response = _ScriptedResponse([b"1234", b"5"], status_code=500)
+        client = _ScriptedClient([response])
+        with (
+            mock.patch("minimalcode.httpclient._MAX_ERROR_RESPONSE_BYTES", 4),
+            self.assertRaisesRegex(ToolError, "4-byte body limit"),
+        ):
+            post_json(
+                client,
+                "https://provider.test/v1/tools",
+                {},
+                label="web",
+                timeout=5,
+            )
+        self.assertEqual(client.sent, 1)
+        self.assertTrue(response.closed)
+
+    def test_request_serialization_failures_are_tool_errors(self) -> None:
+        for error in (
+            RecursionError("too deep"),
+            TypeError("not JSON serializable"),
+            ValueError("circular reference"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                client = _ScriptedClient([], build_error=error)
+                with self.assertRaisesRegex(ToolError, "serialization failed"):
+                    post_json(
+                        client,
+                        "https://provider.test/v1/tools",
+                        {},
+                        label="web",
+                        timeout=5,
+                    )
+                self.assertEqual(client.sent, 0)
 
     def test_expired_budget_reports_a_timeout_instead_of_attempt_zero(self) -> None:
         # The loop broke before the first attempt, so the final message

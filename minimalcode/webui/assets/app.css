@@ -2066,6 +2066,71 @@ button {
   }
 }
 
+@media (max-width: 439px) {
+  .welcome {
+    padding: 0 16px calc(16px + env(safe-area-inset-bottom));
+  }
+
+  .input-container {
+    padding: 0 16px env(safe-area-inset-bottom);
+  }
+
+  .function-row {
+    gap: 6px;
+    padding: 10px 8px 12px;
+  }
+
+  .toggles {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .right {
+    gap: 2px;
+  }
+
+  #composer .composer-button {
+    margin-right: 0;
+  }
+
+  .send-button {
+    margin-left: 2px;
+  }
+
+  .settings-dialog {
+    padding-bottom: calc(22px + env(safe-area-inset-bottom));
+  }
+
+  .settings-cell {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .settings-text {
+    flex: 0 0 auto;
+    padding-right: 0;
+  }
+
+  .settings-cell > .select,
+  .settings-cell > .text-input,
+  .settings-cell > .api-key {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .settings-cell > .button {
+    align-self: flex-start;
+  }
+
+  .theme-option {
+    min-width: 0;
+    height: 64px;
+    padding: 14px 8px;
+  }
+}
+
 /* DeepSeek-only composer switches, attachments, and server-tool cards. */
 .composer-button {
   display: inline-flex;

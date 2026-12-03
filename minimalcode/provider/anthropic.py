@@ -17,7 +17,7 @@ from .common import (
     strip_sse_bom,
     tool_arguments,
 )
-from .types import ProviderReply, ToolCall
+from .types import ProviderReply, ToolCall, _validate_tool_call_ids
 
 # Anthropic requires 1024 <= budget_tokens < max_tokens. The effort names are
 # MinimalCode's, so each one maps to a budget that fits the default 8192-token
@@ -171,7 +171,7 @@ class AnthropicProtocolMixin:
         if isinstance(arguments, str):
             try:
                 parsed = json.loads(arguments or "{}")
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return {}
             return parsed if isinstance(parsed, dict) else {}
         return {}
@@ -181,7 +181,10 @@ class AnthropicProtocolMixin:
         cls,
         message: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        """Build an assistant content list, preferring preserved raw blocks."""
+        """Build an assistant content list from preserved and replayable blocks."""
+        from .server_tools import anthropic_replay
+
+        replayed = anthropic_replay(message.get("server_tools"))
         raw_blocks = message.get("provider_content")
         raw_calls = message.get("tool_calls")
         if isinstance(raw_blocks, list):
@@ -200,21 +203,34 @@ class AnthropicProtocolMixin:
                 for call in raw_calls or []
                 if isinstance(call, dict)
             }
-            replayed = {
+            raw_tool_ids = {
                 str(block.get("id") or "")
                 for block in preserved
                 if block.get("type") == "tool_use"
             }
-            if preserved and expected <= replayed:
-                return preserved
+            merged: list[dict[str, Any]] = []
+            seen: set[tuple[str, str]] = set()
+            for block in [*replayed, *preserved]:
+                block_type = str(block.get("type") or "")
+                identifier = str(block.get("id") or block.get("tool_use_id") or "")
+                key = (block_type, identifier)
+                if identifier and key in seen:
+                    continue
+                if identifier:
+                    seen.add(key)
+                merged.append(block)
+            combined_tool_ids = raw_tool_ids | {
+                str(block.get("id") or "")
+                for block in replayed
+                if block.get("type") == "tool_use"
+            }
+            if preserved and expected <= combined_tool_ids:
+                return merged
 
         blocks = cls._anthropic_content_blocks(message.get("content"))
         # Read links go back as their call/result pair, before the answer text:
         # the result has to follow the call it answers, and its signature is what
         # restores the page into a later turn's context.
-        from .server_tools import anthropic_replay
-
-        replayed = anthropic_replay(message.get("server_tools"))
         if replayed:
             blocks = [*replayed, *blocks]
         if not isinstance(raw_calls, list):
@@ -296,7 +312,7 @@ class AnthropicProtocolMixin:
                 if isinstance(content, str):
                     try:
                         parsed = json.loads(content)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         parsed = None
                     if isinstance(parsed, dict) and parsed.get("status") == "error":
                         tool_result["is_error"] = True
@@ -535,7 +551,7 @@ class AnthropicProtocolMixin:
                     break
                 try:
                     event = json.loads(data)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -714,7 +730,7 @@ class AnthropicProtocolMixin:
             if state["partial_json"]:
                 try:
                     parsed = json.loads(state["partial_json"])
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     # Keep the malformed fragment so the tool layer reports an
                     # invalid-JSON result instead of executing empty arguments.
                     arguments_text = state["partial_json"]
@@ -753,6 +769,7 @@ class AnthropicProtocolMixin:
             raise ProviderError("provider returned an empty stream")
         from .server_tools import anthropic_blocks
 
+        _validate_tool_call_ids(tool_calls)
         return ProviderReply(
             content="".join(content_parts),
             tool_calls=tool_calls,
@@ -844,6 +861,7 @@ class AnthropicProtocolMixin:
         server_blocks = anthropic_blocks(blocks)
         if server_blocks:
             self._emit_server_tool(server_blocks)
+        _validate_tool_call_ids(tool_calls)
         return ProviderReply(
             content="".join(content_parts),
             tool_calls=tool_calls,

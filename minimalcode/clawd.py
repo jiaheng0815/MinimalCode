@@ -85,7 +85,7 @@ def read_endpoint(path: Path) -> str | None:
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or data.get("app") != CLAWD_APP_ID:
         return None
@@ -143,7 +143,7 @@ def registered_agent_id(paths: Iterable[Path] | None = None) -> str | None:
     for path in paths if paths is not None else prefs_paths():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(data, dict):
             continue
@@ -176,7 +176,7 @@ def prefs_document(target: Path) -> dict[str, Any]:
         data = json.loads(target.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise RuntimeError(f"cannot read Clawd preferences at {target}: {exc}") from exc
     if not isinstance(data, dict):
         raise TypeError(f"unexpected Clawd preferences at {target}")
@@ -278,7 +278,7 @@ def prefs_version(paths: Iterable[Path] | None = None) -> int | None:
     for path in paths if paths is not None else prefs_paths():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if isinstance(data, dict):
             version = data.get("version")
@@ -286,6 +286,13 @@ def prefs_version(paths: Iterable[Path] | None = None) -> int | None:
                 return version
             return None
     return None
+
+
+def _encode_payload(payload: dict[str, Any]) -> bytes:
+    """Encode JSON as UTF-8 while escaping lone surrogates."""
+    return json.dumps(payload, ensure_ascii=False).encode(
+        "utf-8", errors="backslashreplace"
+    )
 
 
 def probe_state(
@@ -320,7 +327,7 @@ def probe_state(
     }
     request = urllib.request.Request(
         endpoint,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        data=_encode_payload(payload),
         method="POST",
     )
     request.add_header("Content-Type", "application/json")
@@ -364,6 +371,7 @@ class ClawdBridge:
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(
             maxsize=_QUEUE_LIMIT
         )
+        self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         # A local loopback call must never be routed through an environment
         # proxy: Clawd rejects foreign authorities and some proxies refuse
@@ -440,21 +448,28 @@ class ClawdBridge:
         would leave a stale card behind until Clawd's own idle timeout. The
         join is bounded: a pet that stopped responding must not delay exit.
         """
-        if not self._running:
-            return
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
-        self._running = False
+        with self._state_lock:
+            if not self._running:
+                return
+            self._running = False
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                self._discard_oldest()
+                self._queue.put_nowait(None)
         thread = self._thread
         if thread is not None:
             thread.join(timeout=flush_timeout)
 
     # -- transport -----------------------------------------------------
-    def _emit(self, state: str, event: str, *, tool_name: str | None = None) -> None:
-        if not self._running:
+    def _discard_oldest(self) -> None:
+        try:
+            self._queue.get_nowait()
+        except queue.Empty:
             return
+        self._queue.task_done()
+
+    def _emit(self, state: str, event: str, *, tool_name: str | None = None) -> None:
         payload: dict[str, Any] = {
             "agent_id": self.agent_id,
             "session_id": self.session_id,
@@ -465,10 +480,16 @@ class ClawdBridge:
         }
         if tool_name:
             payload["tool_name"] = tool_name
-        try:
-            self._queue.put_nowait(payload)
-        except queue.Full:
-            return
+        with self._state_lock:
+            if not self._running:
+                return
+            try:
+                self._queue.put_nowait(payload)
+            except queue.Full:
+                if event != "SessionEnd":
+                    return
+                self._discard_oldest()
+                self._queue.put_nowait(payload)
 
     def _worker(self) -> None:
         while True:
@@ -497,7 +518,7 @@ class ClawdBridge:
         endpoint = self._endpoint()
         if endpoint is None:
             return
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = _encode_payload(payload)
         request = urllib.request.Request(endpoint, data=body, method="POST")
         request.add_header("Content-Type", "application/json")
         try:

@@ -1,57 +1,68 @@
 # Compatibility and migration
 
-Applies to MinimalCode 1.11.2. The 0.6 → 0.7 migration below still
-describes the current public surface; 0.8, 1.0, 1.1, 1.2, 1.3, 1.3.1, 1.3.2,
-1.4.0, 1.4.1, 1.4.2, 1.4.3, 1.5.0, 1.5.1, 1.5.2, 1.5.3, 1.5.4, 1.6.0, 1.7.0,
-1.8.0, 1.8.1, 1.9.0, 1.10.0, 1.10.1, 1.11.0, 1.11.1 and 1.11.2 added no further
-breaking import changes (`minimalcode.httpclient`, `minimalcode.clipboard`,
-`minimalcode.mcp`, `minimalcode.media`, and `minimalcode.webui` are new
-modules, not renamed ones).
+Applies to MinimalCode 1.11.3.
 
 The public API of a package is the set of names in its `__all__`. Everything
 else is internal and may move between releases.
 
-No `__all__` name, CLI flag, configuration key, JSON output field, session
-format, or import path was removed in 1.7.0, 1.8.0, 1.8.1, 1.9.0, 1.10.0, 1.10.1,
-1.11.0, 1.11.1 or 1.11.2. Every change is additive: new tools join `tools.allow` and the
-read-only set, every new settings block is optional, and a `settings.json`
-written for 1.6.0 keeps working unchanged. The 1.8.0 web UI drives the same agent
-and the same JSONL files, so a conversation started in the browser is the file
+Since 1.7.0 no `__all__` name, CLI flag, configuration key, JSON output field,
+session format, or import path has been removed (1.0 – 1.6.0 kept the same
+promise; the per-version sections below record anything that moved), and the
+0.6 → 0.7 migration still describes the current public surface
+(`minimalcode.httpclient`, `minimalcode.clipboard`, `minimalcode.mcp`,
+`minimalcode.media`, and `minimalcode.webui` are new modules, not renamed
+ones). Every change is additive: new tools join `tools.allow` and the read-only
+set, every new settings block is optional, and a `settings.json` written for
+1.6.0 keeps working unchanged. The 1.8.0 web UI drives the same agent and the
+same JSONL files, so a conversation started in the browser is the file
 `--continue` resumes in the terminal.
 
-1.9.0 has **behavioural** changes behind unchanged keys. The bundled DeepSeek
-presets now default `server_tools.enabled` to `true` and `web_tools.enabled` to
-`false`, so web search runs on DeepSeek's servers instead of this process
-POSTing the per-call Search/Fetch API. A `settings.json` that never mentioned
-either block picks up the new default; one that explicitly wrote
-`web_tools.enabled: true` keeps its old path (and keeps paying per call) until
-the key is changed. Nothing is rewritten on the user's behalf — see
-`## What 1.9.0 changed`.
+## Version index
 
-1.10.0 adds two visible behaviours without touching the file: DeepSeek's
-HTTP-call features can come from another configured DeepSeek block, and a Chat
-tool-call message now replays its `reasoning_content`. See
-`## What 1.10.0 changed`.
+Key: **added** means opt-in surface only, **changed** means a default or an
+observable behaviour moved, **fixed** means a defect repair behind unchanged
+keys. Each version links to its own section.
 
-1.10.1 removes the paid Search/Fetch block from the bundled presets, so a
-freshly initialised `settings.json` contains no per-request endpoint. The
-`web_tools` key itself is still accepted, and an existing block keeps its old
-behaviour; see `## What 1.10.1 changed`.
+| Version | Kind | What it means when upgrading |
+|---|---|---|
+| [1.11.3](#what-1113-fixed) | fixed | Hardening only: malformed input, protocol replay, web-runtime switching, modified-Enter handling. |
+| [1.11.2](#what-1112-fixed) | fixed | The multiline input regression from 1.11.1: `LF` and modified Enter insert a newline, plain `Enter` submits, a paste stays whole. |
+| [1.11.1](#what-1111-fixed) | fixed | The Agent web path works again: the bundled DeepSeek presets enable `web_tools` and disable `server_tools`. An omitted `--sandbox` flag no longer overrides `sandbox.enabled`. |
+| [1.11.0](#what-1110-added) | added | `providers.<name>.thinking` and the keyless `ninfer` preset. Only a provider that pins an effort changes its default. |
+| [1.10.1](#what-1101-changed) | changed | The bundled presets drop the billed `web_tools` block (restored in 1.11.1). The key itself and an existing block keep working. |
+| [1.10.0](#what-1100-added) | added, changed, fixed | DeepSeek's HTTP features can come from another configured block; a Chat tool-call message replays `reasoning_content`; a provider switch keeps the media tools. |
+| [1.9.0](#what-190-changed) | changed | Web search defaults to the server-side tools. A file that explicitly wrote `web_tools.enabled: true` keeps paying per call until the key is changed. |
+| [1.8.1](#what-181-fixed) | fixed | The page keeps its reasoning blocks across a reload; `Origin` must match the host *and* the port. |
+| [1.8.0](#what-180-added) | added | `--web` and the `webui/` package. The terminal path is untouched. |
+| [1.7.0](#what-170-added) | added | `media` blocks, session titles, `latest_reminder`, reranked search results. New tools need an explicit `tools.allow` entry. |
+| [1.6.0](#what-160-added) | added | `mcp.servers`. No `mcp` block, no child process. |
+| 1.0 – 1.5.4 | added, fixed | Additive or defect-fix releases; no configuration change is required. |
 
-1.11.0 adds a `providers.<name>.thinking` key and a keyless `ninfer` preset. A
-provider that pins an effort now starts at that level unless `--thinking` or
-`/effort` says otherwise; providers without the key are unaffected. See
-`## What 1.11.0 added`.
+Three keys changed their effective default without changing their name:
+`server_tools.enabled` and `web_tools.enabled` in 1.9.0 (flipped back in
+1.11.1), and `providers.<name>.thinking` in 1.11.0. A file that explicitly
+wrote the old value keeps it: nothing is rewritten on the user's behalf, and no
+`init` or `config` command repairs a stale block.
 
-1.11.1 fixes the web path behind unchanged keys. DeepSeek's bundled presets
-again enable `web_tools` and disable `server_tools`; when both are enabled in an
-existing file, `web_tools` takes precedence. The independent Search/Fetch API
-bills successful requests, unlike the Chatbot server-tool path. See
-`## What 1.11.1 fixed`.
+## What 1.11.3 fixed
 
-1.11.2 fixes the multiline input regression introduced by 1.11.1. `LF` and
-modified Enter insert a newline, plain `Enter` submits, and pasted multiline
-text no longer stops at its first line. See `## What 1.11.2 fixed`.
+- The web composer inserts a newline itself for `Ctrl+Enter`, `Cmd+Enter`, and
+  `Alt+Enter`; plain `Enter` still submits and multiline paste remains intact.
+- Oversized integers and deeply nested JSON in settings, transcripts, web
+  requests, MCP messages, and provider responses are reported or skipped
+  through the owning error type instead of escaping as Python recursion errors.
+- Responses fallback keeps reasoning, usage, title, citations, and server-tool
+  blocks. Anthropic replay keeps read-link signatures even beside preserved
+  assistant blocks.
+- Damaged tool histories are normalized into protocol-valid call/result pairs.
+  The same history remains usable across Chat, Responses, and Messages.
+- Session lists match `load()` for provider/model/workspace metadata and late
+  titles. A web delete is scoped to the current workspace.
+- Provider/thinking switches validate a complete candidate before replacing
+  the live runtime, roll back on failure, and close unused clients and MCP
+  processes.
+- Non-loopback web binds create an API token automatically and cap concurrent
+  handlers; loopback use keeps the previous no-token workflow.
 
 ## What 1.11.2 fixed
 
@@ -103,12 +114,12 @@ text no longer stops at its first line. See `## What 1.11.2 fixed`.
 
 ## What 1.10.1 changed
 
-## What 1.10.1 changed
-
 - The bundled `deepseek` and `deepseek-anthropic` presets no longer contain a
   `web_tools` block. `minimalcode init` and `config show` therefore never emit
   `https://api.deepseek.com/v1/tools`, `search`, or `fetch`: the only default web
-  path is `server_tools`, which bills model tokens only.
+  path is `server_tools`, which bills model tokens only. 1.11.1 restored the
+  enabled block in both presets because the server-tool path cannot serve an
+  Agent; see `## What 1.11.1 fixed`.
 - `web_tools` is still a supported configuration key with the same schema. A
   settings file that writes the complete block and sets `enabled: true` behaves
   exactly as before (5 CNY per 1,000 successful requests). `ProviderWebClient`
@@ -118,8 +129,6 @@ text no longer stops at its first line. See `## What 1.11.2 fixed`.
 - The `deepseek-anthropic` preset had lost `search_path` in 1.10.0 while removing
   a duplicated `base_url`; enabling that block would have failed validation.
   The block is now gone with the rest of the paid endpoint.
-
-## What 1.10.0 added
 
 ## What 1.10.0 added
 
@@ -469,6 +478,7 @@ used to be silently wrong:
   turned into U+FFFD.
 
 ## What 1.4.3 changed
+
 No public `__all__` name, CLI flag, configuration key, JSON output field, session
 format, or import path changed; nothing was added or removed either. Every
 change is a defect fix, and the observable differences only appear in cases
@@ -777,3 +787,14 @@ rg -n "minimalcode\.(tools|sandbox|provider|highlight)\." .
 - `__all__` is the contract; documenting a name there makes it part of the
   public API and keeps it stable across releases.
 - Behavior changes and removals are recorded in `CHANGELOG.md`.
+
+## See also
+
+- [../CHANGELOG.md](../CHANGELOG.md): the same changes grouped by release, with
+  the defects and their tests.
+- [configuration.md](configuration.md): every key, default, and enum a
+  `settings.json` can contain.
+- [architecture.md](architecture.md): where each module lives and which one owns
+  a given setting.
+- [../README.md](../README.md): the user-facing introduction and the
+  one-line-per-version upgrade table.

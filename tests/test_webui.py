@@ -8,19 +8,26 @@ write actually persists, and what a browser is allowed to reach.
 from __future__ import annotations
 
 import http.client
+import io
 import json
+import os
 import re
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from minimalcode.config import load_settings
 from minimalcode.errors import ConfigError
 from minimalcode.provider import ProviderReply, ToolCall
-from minimalcode.webui import create_server
-from minimalcode.webui.runtime import Busy, WebRuntime, browse_directories
+from minimalcode.webui import create_server, serve
+from minimalcode.webui.runtime import (
+    Busy,
+    WebRuntime,
+    _is_loopback_url,
+    browse_directories,
+)
 
 
 class FakeProvider:
@@ -207,6 +214,110 @@ class WebUiCase(unittest.TestCase):
         return json.loads((self.home / "settings.json").read_text(encoding="utf-8"))
 
 
+class ServeTests(WebUiCase):
+    def test_serve_forwards_initial_thinking_to_the_runtime(self) -> None:
+        runtime = Mock()
+        runtime.describe.return_value = {
+            "workspace": str(self.workspace.resolve()),
+            "provider": "fake",
+            "protocol": "openai_chat",
+            "model": "fake-model",
+        }
+        server = Mock()
+        server.server_address = ("127.0.0.1", 8090)
+        with (
+            patch(
+                "minimalcode.webui.server.WebRuntime", return_value=runtime
+            ) as construct,
+            patch(
+                "minimalcode.webui.server.create_server", return_value=server
+            ) as create,
+        ):
+            code = serve(
+                self.settings,
+                self.workspace,
+                thinking=" high ",
+                output=io.StringIO(),
+            )
+
+        self.assertEqual(code, 0)
+        construct.assert_called_once_with(
+            self.settings,
+            self.workspace,
+            provider=None,
+            model=None,
+            thinking=" high ",
+            read_only=False,
+            save_session=True,
+        )
+        server.serve_forever.assert_called_once_with(poll_interval=0.2)
+        create.assert_called_once_with(runtime, "127.0.0.1", 8090, auth_token=None)
+        server.server_close.assert_called_once_with()
+        runtime.close.assert_called_once_with()
+
+    def test_serve_forwards_and_prints_a_remote_token_once(self) -> None:
+        runtime = Mock()
+        runtime.describe.return_value = {
+            "workspace": str(self.workspace.resolve()),
+            "provider": "fake",
+            "protocol": "openai_chat",
+            "model": "fake-model",
+        }
+        server = Mock()
+        server.server_address = ("0.0.0.0", 8090)
+        server.auth_token = "remote-secret"
+        output = io.StringIO()
+        with (
+            patch("minimalcode.webui.server.WebRuntime", return_value=runtime),
+            patch(
+                "minimalcode.webui.server.create_server", return_value=server
+            ) as create,
+        ):
+            code = serve(
+                self.settings,
+                self.workspace,
+                host="0.0.0.0",
+                auth_token="remote-secret",
+                output=output,
+            )
+
+        self.assertEqual(code, 0)
+        create.assert_called_once_with(
+            runtime, "0.0.0.0", 8090, auth_token="remote-secret"
+        )
+        text = output.getvalue()
+        self.assertEqual(text.count("remote-secret"), 1)
+        self.assertIn("required for API access", text)
+        self.assertIn("#token=<token>", text)
+        server.server_close.assert_called_once_with()
+        runtime.close.assert_called_once_with()
+
+    def test_serve_prints_an_explicit_token_on_loopback(self) -> None:
+        runtime = Mock()
+        runtime.describe.return_value = {
+            "workspace": str(self.workspace.resolve()),
+            "provider": "fake",
+            "protocol": "openai_chat",
+            "model": "fake-model",
+        }
+        server = Mock()
+        server.server_address = ("127.0.0.1", 8090)
+        server.auth_token = "local-secret"
+        output = io.StringIO()
+        with (
+            patch("minimalcode.webui.server.WebRuntime", return_value=runtime),
+            patch("minimalcode.webui.server.create_server", return_value=server),
+        ):
+            serve(
+                self.settings,
+                self.workspace,
+                auth_token="local-secret",
+                output=output,
+            )
+
+        self.assertEqual(output.getvalue().count("local-secret"), 1)
+
+
 class RuntimeTests(WebUiCase):
     def test_describe_reports_the_selected_provider_and_format(self) -> None:
         state = self.runtime().describe()
@@ -217,6 +328,52 @@ class RuntimeTests(WebUiCase):
         self.assertEqual(state["protocol"], "openai_responses")
         self.assertIn("anthropic_messages", state["protocols"])
         self.assertEqual(state["workspace"], str(self.workspace.resolve()))
+
+    def test_initial_thinking_is_stripped_and_forwarded(self) -> None:
+        cases = (
+            (" high ", "high", True),
+            (" none ", "none", False),
+            (None, "", True),
+            ("   ", "", True),
+        )
+        for thinking, effective, enabled in cases:
+            with self.subTest(thinking=thinking):
+                fakeprovider_calls.clear()
+                runtime = self.runtime(thinking=thinking)
+                self.assertEqual(runtime._thinking, effective)
+                self.assertEqual(runtime.describe()["thinking"], enabled)
+                with patch(
+                    "minimalcode.webui.runtime.create_provider", fake_create_provider
+                ):
+                    runtime.chat("hello", lambda event, data: None)
+                self.assertEqual(fakeprovider_calls[-1], effective or None)
+                runtime.close()
+
+    def test_web_metadata_escapes_lone_surrogates_and_recovers_from_bad_utf8(
+        self,
+    ) -> None:
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        folder = runtime.library.create(self.workspace, "资料-\ud800")
+        runtime.reasoning.remember(
+            "session-1", "回答-\ud801", [{"text": "思考-\ud802", "seconds": 1}]
+        )
+
+        folders = json.loads(runtime.library.path.read_text(encoding="utf-8"))
+        reasoning = json.loads(runtime.reasoning.path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            folders["workspaces"][runtime.library._key(self.workspace)]["folders"],
+            [folder],
+        )
+        self.assertEqual(
+            reasoning["sessions"]["session-1"][0]["rounds"][0]["text"],
+            "思考-\ud802",
+        )
+
+        runtime.library.path.write_bytes(b"\xff")
+        runtime.reasoning.path.write_bytes(b"\xff")
+        self.assertEqual(runtime.library.folders(self.workspace), [])
+        self.assertEqual(runtime.reasoning.recall("session-1", []), {})
 
     def test_settings_write_persists_vendor_format_and_model(self) -> None:
         runtime = self.runtime()
@@ -259,7 +416,59 @@ class RuntimeTests(WebUiCase):
         with self.assertRaises(ConfigError):
             runtime.apply_settings({"protocol": "grpc"})
         with self.assertRaises(ConfigError):
+            runtime.apply_settings({"protocol": ["openai_chat"]})
+        with self.assertRaises(ConfigError):
             runtime.apply_settings({"model": 7})
+
+    def test_failed_thinking_rebuild_restores_the_previous_switch(self) -> None:
+        runtime = self.runtime()
+        previous = runtime._thinking
+
+        with (
+            patch.object(runtime, "_reload_agent", side_effect=OSError("broken")),
+            self.assertRaisesRegex(OSError, "broken"),
+        ):
+            runtime.set_thinking(False)
+
+        self.assertEqual(runtime._thinking, previous)
+
+    def test_agent_creation_failure_closes_every_candidate(self) -> None:
+        runtime = self.runtime()
+
+        class Closeable:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Tools:
+            def __init__(self) -> None:
+                self.mcp = manager
+
+        provider = Closeable()
+        client = Closeable()
+        manager = Closeable()
+        tools = Tools()
+        with (
+            patch.object(
+                runtime,
+                "_build",
+                return_value=(provider, "fake", "fake-model", [client], tools),
+            ),
+            patch.object(
+                runtime.store,
+                "create",
+                side_effect=OSError("cannot create transcript"),
+            ),
+            self.assertRaisesRegex(OSError, "cannot create transcript"),
+        ):
+            runtime._ensure_agent()
+
+        self.assertTrue(provider.closed)
+        self.assertTrue(client.closed)
+        self.assertTrue(manager.closed)
+        self.assertIsNone(runtime._provider)
 
     def test_settings_keep_command_line_overrides(self) -> None:
         runtime = self.runtime()
@@ -572,6 +781,8 @@ class RuntimeTests(WebUiCase):
         after = runtime.describe()
         self.assertEqual(after["provider"], before["provider"])
         self.assertEqual(after["model"], before["model"])
+        self.assertFalse((self.home / "settings.json").exists())
+        self.assertEqual(runtime.settings.data["model"], self.settings.data["model"])
 
     def test_a_settings_change_cannot_start_inside_a_turn(self) -> None:
         """The idle check and the change it protects share one gate."""
@@ -665,6 +876,54 @@ class RuntimeTests(WebUiCase):
         block = self.settings_file()["providers"]["local-gw"]
         self.assertFalse(block["require_api_key"])
 
+    def test_loopback_detection_uses_the_parsed_hostname(self) -> None:
+        for value in (
+            "https://localhost.evil.com/v1",
+            "https://example.com/?next=//localhost",
+            "https://127.0.0.1.example.com/v1",
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(_is_loopback_url(value))
+        for value in (
+            "http://localhost:8080/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://127.0.0.2:9000/v1",
+            "http://[::1]:8000/v1",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(_is_loopback_url(value))
+
+        runtime = self.runtime()
+        with self.assertRaisesRegex(ConfigError, "API key"):
+            runtime.apply_settings(
+                {
+                    "custom": True,
+                    "name": "spoofed-local",
+                    "base_url": "https://localhost.evil.com/v1",
+                }
+            )
+
+    def test_corrupt_folder_assignment_does_not_break_the_sidebar(self) -> None:
+        path = self.home / "webui" / "folders.json"
+        path.parent.mkdir(parents=True)
+        workspace_key = os.path.normcase(str(self.workspace.resolve()))
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "workspaces": {
+                        workspace_key: {
+                            "folders": [{"id": "folder-1", "name": "Work"}],
+                            "assignments": {"session-1": []},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        runtime = self.runtime()
+        self.assertEqual(runtime.library.assignments(self.workspace), {})
+
     def test_deepseek_features_stay_available_from_another_provider(self) -> None:
         """A second DeepSeek block keeps OCR and speech on another vendor's chat."""
         import os
@@ -706,19 +965,23 @@ class HttpTests(WebUiCase):
         self.runtime = WebRuntime(self.settings, self.workspace)
         self.addCleanup(self.runtime.close)
         self.server = create_server(self.runtime, "127.0.0.1", 0)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(
-            target=self.server.serve_forever,
+        self.port = self._start_server(self.server)
+
+    def _start_server(self, server) -> int:
+        thread = threading.Thread(
+            target=server.serve_forever,
             kwargs={"poll_interval": 0.05},
             daemon=True,
         )
-        self.thread.start()
-        self.addCleanup(self._stop_server)
+        thread.start()
+        self.addCleanup(self._stop_server, server, thread)
+        return server.server_address[1]
 
-    def _stop_server(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(10)
+    @staticmethod
+    def _stop_server(server, thread) -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
 
     def request(
         self,
@@ -726,8 +989,11 @@ class HttpTests(WebUiCase):
         path: str,
         body: dict | None = None,
         headers: dict[str, str] | None = None,
+        port: int | None = None,
     ) -> tuple[int, bytes]:
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.port if port is None else port, timeout=20
+        )
         payload = json.dumps(body).encode() if body is not None else None
         sent = {"Content-Type": "application/json"} if payload else {}
         sent.update(headers or {})
@@ -752,6 +1018,45 @@ class HttpTests(WebUiCase):
             self.assertIn("deepseek", json.loads(second.read()))
         finally:
             connection.close()
+
+    def test_api_requires_a_token_while_static_assets_stay_public(self) -> None:
+        auth_server = create_server(
+            self.runtime, "127.0.0.1", 0, auth_token="remote-secret"
+        )
+        port = self._start_server(auth_server)
+
+        self.assertEqual(self.request("GET", "/", port=port)[0], 200)
+        status, body = self.request("GET", "/api/state", port=port)
+        self.assertEqual(status, 401)
+        self.assertIn("authentication required", body.decode())
+        status, body = self.request(
+            "POST",
+            "/api/settings",
+            {"padding": "x" * (128 * 1024)},
+            port=port,
+        )
+        self.assertEqual(status, 401)
+        self.assertIn("authentication required", body.decode())
+        status, _ = self.request(
+            "GET",
+            "/api/state",
+            headers={"X-MinimalCode-Token": "remote-secret"},
+            port=port,
+        )
+        self.assertEqual(status, 200)
+
+    def test_json_escapes_a_lone_surrogate_instead_of_dropping_the_reply(
+        self,
+    ) -> None:
+        with patch.object(
+            self.runtime,
+            "describe",
+            return_value={"workspace": "path-\ud800"},
+        ):
+            status, body = self.request("GET", "/api/state")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["workspace"], "path-\ud800")
 
     def test_page_and_state_are_served(self) -> None:
         status, body = self.request("GET", "/")
@@ -779,6 +1084,13 @@ class HttpTests(WebUiCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/api/chat", script)
         self.assertIn(b"CUSTOM_PROVIDER", script)
+        self.assertIn(b"function insertPromptNewline", script)
+        self.assertIn(b"setRangeText", script)
+        self.assertIn(b"event.ctrlKey", script)
+        self.assertEqual(
+            script.count(b'dom.providerSelect.addEventListener("change"'),
+            1,
+        )
         status, body = self.request("GET", "/api/state")
         self.assertEqual(status, 200)
         state = json.loads(body)
@@ -787,6 +1099,24 @@ class HttpTests(WebUiCase):
         self.assertIn("thinking", state)
         self.assertIn("active", state["deepseek"])
         self.assertTrue(any(item["deepseek"] for item in state["providers"]))
+
+    def test_json_with_an_oversized_integer_is_a_bad_request(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        oversized = "1" * 5_000
+        try:
+            connection.request(
+                "POST",
+                "/api/settings",
+                body=oversized.encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            payload = response.read().decode("utf-8")
+        finally:
+            connection.close()
+
+        self.assertEqual(response.status, 400)
+        self.assertIn("invalid JSON body", payload)
 
     def test_stylesheet_braces_are_balanced(self) -> None:
         """One stray ``{`` makes the browser drop every rule after it.
@@ -899,6 +1229,25 @@ class HttpTests(WebUiCase):
         self.assertIn("min-width: 0", toggle)
         self.assertNotIn("flex-shrink: 0", toggle)
 
+    def test_small_screen_keeps_controls_inside_the_viewport(self) -> None:
+        """A 320px screen must not clip composer actions or stack labels by letter."""
+        status, css = self.request("GET", "/app.css")
+        self.assertEqual(status, 200)
+        text = re.sub(r"/\*.*?\*/", "", css.decode(), flags=re.DOTALL)
+        small = text.rsplit("@media (max-width: 439px)", 1)[1]
+
+        self.assertIn(
+            "padding: 0 16px calc(16px + env(safe-area-inset-bottom));", small
+        )
+        self.assertIn("padding: 0 16px env(safe-area-inset-bottom);", small)
+        self.assertIn("flex-direction: column;", small)
+        self.assertIn(
+            ".settings-cell > .select,\n  .settings-cell > .text-input,\n"
+            "  .settings-cell > .api-key {\n"
+            "    width: 100%;",
+            small,
+        )
+
     def test_settings_endpoint_writes_the_file(self) -> None:
         status, body = self.request(
             "POST",
@@ -1010,7 +1359,7 @@ class HttpTests(WebUiCase):
         status, _ = self.request(
             "POST",
             "/api/new",
-            {},
+            {"padding": "x" * (128 * 1024)},
             headers={"Origin": f"http://127.0.0.1:{self.port + 1}"},
         )
         self.assertEqual(status, 403)
@@ -1056,6 +1405,37 @@ class HttpTests(WebUiCase):
         messages = json.loads(body)["messages"]
         self.assertEqual(len(messages), 2)
         self.assertEqual(messages[1]["thinking"][0]["text"], "reading the workspace")
+
+    def test_chat_stream_escapes_a_lone_surrogate(self) -> None:
+        class SurrogateProvider(FakeProvider):
+            def stream_chat(
+                self,
+                messages,
+                *,
+                tools=None,
+                on_text=None,
+                on_thinking=None,
+            ):
+                if on_text:
+                    on_text("answer-\ud800")
+                return ProviderReply(
+                    content="answer-\ud800",
+                    tool_calls=[],
+                    finish_reason="stop",
+                    usage={},
+                )
+
+        def factory(*args, **kwargs):
+            return SurrogateProvider(), "fake", "fake-model"
+
+        with patch("minimalcode.webui.runtime.create_provider", factory):
+            status, body = self.request("POST", "/api/chat", {"message": "hello"})
+
+        self.assertEqual(status, 200)
+        events = sse_events(body.decode())
+        delta = next(data for name, data in events if name == "delta")
+        self.assertEqual(delta["text"], "answer-\ud800")
+        self.assertEqual(events[-1][0], "done")
 
     def test_each_tool_round_arrives_as_its_own_block(self) -> None:
         """The page groups 思考/正文/工具 per round, so the stream must say when."""

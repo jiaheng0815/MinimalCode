@@ -1,5 +1,32 @@
 # 更新日志
 
+## 1.11.3 - 2026-11-27
+
+完整审计 Agent 的输入、协议、会话、工具循环与网页运行时边界，并修复发布 1.11.2 后仍存在的稳定性、安全性与多行输入问题。
+
+### 修复
+
+- 网页输入框显式插入修饰键 Enter 的换行：`Ctrl+Enter`、`Cmd+Enter`、`Alt+Enter` 不再依赖各浏览器对 textarea 的默认行为；普通 Enter 继续提交，多行剪贴板粘贴仍由原生 textarea 完整处理。
+- 网页移动端输入区保留覆盖安全区的底部边距，390px 宽度下所有开关和操作按钮同排显示，320px 下按行稳定换行且不再裁切发送键。小屏设置页改为纵向字段布局，避免标签被压成逐字竖排。
+- 网页服务绑定非回环地址时自动生成 API 令牌，所有 `/api/*` 路由都要求 `X-MinimalCode-Token`；静态页面仍可公开加载。令牌只在启动时打印一次，页面从 URL fragment 读取后立即从地址栏移除并只保留在内存中。并发请求固定上限为 16，超过时直接返回 503，避免未认证连接创建无限处理线程。
+- 配置、会话、网页请求、MCP 消息、媒体响应与供应商 JSON 现在统一处理超深嵌套和超长整数产生的 `RecursionError` / `ValueError`。损坏数据会转成 `ConfigError`、`ToolError`、`MCPError`、`ProviderError`、HTTP 400，或被安全跳过，不会终止 Agent 主进程。
+- Responses 流式与非流式回退保留标题、用量、引用、服务端工具块和推理文本；Anthropic 回放会把 read-link 的服务端块与保留的原始块合并，不再因原始 `provider_content` 完整而丢掉网页签名。
+- 损坏或中断的工具历史会规范函数名、参数、调用 ID 与结果配对；非对象函数、重复 ID、孤立结果和超深 JSON 参数都会自愈或以工具错误返回。Chat、Responses 与 Messages 三种协议都能继续下一轮。
+- 会话列表和后续 `load()` 对 provider/model/workspace 采用同一套有效元数据规则，并扫描完整标题位置；后续损坏 `meta` 不再覆盖有效值。网页删除会话严格限定在当前工作区。
+- 网页切换 provider/model/thinking 时先构建候选运行时，再原子替换；构建、校验、写盘或 Agent 初始化失败会回滚 provider/model/开关，并关闭候选 HTTP client、provider 与 MCP 子进程。
+- 自定义 API 的环回地址判定改为解析主机名，`localhost.evil.com` 或带 `//localhost` 查询串的远程 URL 不再被误认为本地免密钥端点。
+- 配置额外校验 provider 协议、`safety_check.level`、`reminder.platform` 和 `latest_reminder` 类型；`folders.json` 的损坏 assignment、会话中的非对象字段与 MCP 重放块不会再中断侧边栏或下一轮请求。
+- 终端编辑器会把提示符裁剪到终端宽度，极小窗口下光标仍保持在可视范围内；长文本自动换行与逻辑换行后的退格仍可返回上一行。
+
+### 测试
+
+- 新增配置、会话、HTTP、MCP、Chat/Responses/Messages、DeepSeek 服务端工具、网页运行时资源回收、输入组合与极小终端的回归测试。
+- 测试环境清空宿主 `ANTHROPIC_API_KEY`，避免“缺少凭据”用例意外调用开发者真实账号。
+
+### 变更
+
+- 版本号升级到 1.11.3。没有删除公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema；所有修复都兼容 1.11.x 已有配置与会话。
+
 ## 1.11.2 - 2026-11-21
 
 修复 1.11.1 多行输入编辑器中的 Ctrl+Enter 与剪贴板多行粘贴回归。
@@ -34,7 +61,7 @@
 - 新增回归测试：默认配置必须暴露 `web_search` / `web_fetch`；服务端工具与已启用的独立 API 同时存在时，服务端声明必须为空；终端长行退格必须跨过可视换行与逻辑换行；缺省 CLI 开关不得覆盖配置中的沙箱值。
 - 文档：`README.md`、`docs/configuration.md`、`docs/architecture.md` 与 `docs/compatibility.md` 同步 Agent 与服务端 Chatbot 工具的边界，并记录新的终端编辑行为。
 
-## 1.11.0 - 2026-12-06
+## 1.11.0 - 2026-11-21
 
 新增本地服务预设 `ninfer`（免密钥、`localhost:8080`、262k 上下文、默认 `xhigh` 推理强度），并让任意供应商都能固定自己的默认推理强度。
 
@@ -50,8 +77,7 @@
 - 版本号升级到 1.11.0。新增配置键 `providers.<name>.thinking`，内置预设数从 37 增至 38（本地服务 4 个）。没有删除任何公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema。
 - 文档：`README.md` 更新当前版本、预设表与本地服务说明、`/model` 示例与 1.10.1 → 1.11.0 升级说明；`docs/configuration.md` 的 provider 字段表补 `thinking`，预设表补 `ninfer` 与优先级说明；`docs/compatibility.md` 记录新增键与预设。
 
-## 1.10.1 - 2026-12-05
-## 1.10.1 - 2026-12-05
+## 1.10.1 - 2026-11-21
 
 默认配置里不再出现任何按次计费的联网端点：`deepseek` 与 `deepseek-anthropic` 预设的 `web_tools`（独立 Search/Fetch API，5 元/千次成功请求）整块移除，免费的服务端工具 `server_tools` 保持开启。
 
@@ -65,8 +91,7 @@
 - 版本号升级到 1.10.1。没有删除任何公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema；对已存在的配置文件行为不变（`enabled` 本来就是 `false`）。
 - 文档：`README.md` 的配置示例去掉 `web_tools`，联网与工具两处改成「唯一免费路径 + 手动可选付费 fallback」；`docs/configuration.md` 同步 Web tools 与 provider 表说明；`docs/compatibility.md` 记录默认模板不再包含付费端点。
 
-## 1.10.0 - 2026-12-04
-## 1.10.0 - 2026-12-04
+## 1.10.0 - 2026-11-21
 
 一个会话只用一个聊天接入点，但配置里其余的接入点不再闲着：OCR、语音识别、朗读与独立的 Search/Fetch API 可以由另一个 DeepSeek 接入点执行。同时新增自定义接入点，并让 Chat 协议把工具循环里的思考带进下一轮请求。
 
@@ -93,7 +118,7 @@
 - 版本号升级到 1.10.0。新增 CLI 子命令 `config add-provider`，新增公开函数 `deepseek.feature_source()` 与 `config.valid_provider_name()`，`ProviderReply` 新增 `reasoning` 字段。没有删除任何公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema。
 - 文档：`README.md` 的当前版本从 1.8.1 补到 1.10.0（1.9.0 发布时漏了），并补网页界面的自定义 API、多家 API 同时使用、Chat 的推理回传、工具表里的媒体来源与 1.9.0 → 1.10.0 升级说明；`docs/configuration.md` 补 `Custom endpoints`、`Which provider supplies the DeepSeek feature set`、`require_api_key` 与推理回传；`docs/architecture.md` 补 `feature_source()`、能力分流、`_require_media()` 与 `types.py`/`chat.py` 的 reasoning；`docs/compatibility.md` 把适用范围更新到 1.10.0，并记录新公开名字、`reasoning_content` 与自定义接入点的行为变化。
 
-## 1.9.0 - 2026-12-03
+## 1.9.0 - 2026-11-20
 
 网页端接上 DeepSeek 官方 API 的整套 Chatbot 能力：联网搜索、深度思考搜索、阅读链接、文件解析、内容安全、语音输入与朗读、OCR，并且只在 `api.deepseek.com` 上可用——DeepSeek 网页版协议同样不行。
 

@@ -93,6 +93,25 @@ WASM_URLS = (
 WASM_SHA256 = "b3fca8cc072c1defbd60c02266a8e48bd307a1804aaff4314900aea720e72f7d"
 
 
+def _utf8(text: str) -> str:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ProviderError("deepseek_web: value cannot be encoded as UTF-8") from exc
+    return text
+
+
+def _render_json(value: Any, *, compact: bool = False) -> str:
+    try:
+        if compact:
+            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        else:
+            rendered = json.dumps(value, ensure_ascii=False)
+    except (RecursionError, TypeError, ValueError) as exc:
+        raise ProviderError(f"deepseek_web: JSON serialization failed: {exc}") from exc
+    return _utf8(rendered)
+
+
 def _cache_dir() -> Path:
     override = os.environ.get("MINIMALCODE_CACHE_DIR")
     root = Path(override) if override else Path.home() / ".minimalcode"
@@ -227,6 +246,13 @@ class _PowSolver:
                 f"{', '.join(missing)}; the server changed its challenge shape"
             )
         prefix = f"{challenge['salt']}_{challenge['expire_at']}_"
+        try:
+            challenge["challenge"].encode("utf-8")
+            prefix.encode("utf-8")
+        except (AttributeError, UnicodeEncodeError) as exc:
+            raise ProviderError(
+                "deepseek_web: pow challenge is not UTF-8 text"
+            ) from exc
         with self._lock:
             if not hasattr(self, "_store"):
                 self._load()
@@ -243,7 +269,7 @@ class _PowSolver:
             "signature": challenge["signature"],
             "target_path": challenge.get("target_path", ""),
         }
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        raw = _render_json(payload, compact=True).encode("utf-8")
         return base64.b64encode(raw).decode("ascii")
 
 
@@ -266,6 +292,10 @@ def _client_stream_id() -> str:
     import time
 
     return f"{time.strftime('%Y%m%d')}-{secrets.token_hex(8)}"
+
+
+def _terminal_status(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().upper() in {"FINISHED", "COMPLETED"}
 
 
 def _frag_kind(kind: str | None) -> str:
@@ -343,6 +373,13 @@ def iter_reply_chunks(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
 
     def apply(path: str, value: Any) -> Iterator[tuple[str, str]]:
         nonlocal active
+        if path == "response/status" and _terminal_status(value):
+            yield "done", ""
+            return
+        if path == "response" and isinstance(value, dict):
+            if _terminal_status(value.get("status")):
+                yield "done", ""
+            return
         if path == "response/fragments":
             items = value if isinstance(value, list) else [value]
             for offset, fragment in enumerate(items):
@@ -377,11 +414,14 @@ def iter_reply_chunks(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
         if not line or not line.startswith("data:"):
             continue
         raw = line[len("data:") :].strip()
-        if not raw or raw == "[DONE]":
+        if raw == "[DONE]":
+            yield "done", ""
+            continue
+        if not raw:
             continue
         try:
             event = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(event, dict):
             continue
@@ -393,6 +433,11 @@ def iter_reply_chunks(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
                 chunk = tracker.full(index, fragment)
                 if chunk is not None:
                     yield chunk
+            if _terminal_status(response.get("status")):
+                yield "done", ""
+            continue
+        if isinstance(response, dict) and _terminal_status(response.get("status")):
+            yield "done", ""
             continue
         path = event.get("p")
         if isinstance(path, str):
@@ -534,7 +579,7 @@ def _dsml_value(raw: str, attributes: str) -> Any:
     if 'string="false"' in attributes or "string='false'" in attributes:
         try:
             return json.loads(cleaned)
-        except ValueError:
+        except (ValueError, RecursionError):
             return cleaned
     return cleaned
 
@@ -692,7 +737,7 @@ def _loads_lenient(text: str) -> Any:
     for candidate in attempts:
         try:
             return json.loads(candidate)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             last = exc
     raise _ToolParseError(
         f"invalid tool-call JSON ({last}); argument strings likely contain "
@@ -855,19 +900,22 @@ class DeepSeekWebProtocolMixin:
         if isinstance(calls, list) and calls:
             rendered = []
             for call in calls:
-                function = call.get("function") or {}
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
                 rendered.append(
-                    json.dumps(
+                    _render_json(
                         {
                             "name": function.get("name"),
                             "arguments": function.get("arguments"),
-                        },
-                        ensure_ascii=False,
+                        }
                     )
                 )
             text = (text + "\n" + "\n".join(rendered)).strip()
         label = "tool result" if role == "tool" else role
-        return f"## {label}\n{text}".rstrip()
+        return _utf8(f"## {label}\n{text}".rstrip())
 
     def _ds_web_prompt(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
@@ -876,7 +924,7 @@ class DeepSeekWebProtocolMixin:
         blocks: list[str] = []
         tool_mode = str(self.config.get("tool_mode", "text")).lower()
         if tools and tool_mode == "text":
-            schema = json.dumps(tools, ensure_ascii=False)
+            schema = _render_json(tools)
             blocks.append(f"{TOOL_INSTRUCTIONS}\nAvailable tools:\n{schema}")
         for message in messages:
             if not isinstance(message, dict):
@@ -887,7 +935,7 @@ class DeepSeekWebProtocolMixin:
         prompt = "\n\n".join(blocks).strip()
         if not prompt:
             raise ProviderError("deepseek_web: refusing to send an empty prompt")
-        return prompt
+        return _utf8(prompt)
 
     # ---- handshake -------------------------------------------------------
     def _ds_web_url(self, path: str) -> str:
@@ -922,7 +970,7 @@ class DeepSeekWebProtocolMixin:
         text = body_bytes.decode("utf-8", errors="replace")
         try:
             body = json.loads(text)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ProviderError(
                 f"deepseek_web: {path} returned non-JSON (Cloudflare block?): "
                 f"{text[:300]}"
@@ -1075,8 +1123,12 @@ class DeepSeekWebProtocolMixin:
         tool_filter = _ToolFilter(enabled and bool(tools))
         parts: list[str] = []
         usage: dict[str, int] = {}
+        terminal = False
         try:
             for chunk_kind, text in iter_reply_chunks(self._sse_lines(response)):
+                if chunk_kind == "done":
+                    terminal = True
+                    continue
                 if chunk_kind == "thinking":
                     if on_thinking is not None:
                         on_thinking(text)
@@ -1107,13 +1159,16 @@ class DeepSeekWebProtocolMixin:
             arguments = entry.get("arguments")
             if not isinstance(arguments, (dict, list)):
                 arguments = {}
-            rendered = json.dumps(arguments, ensure_ascii=False)
+            rendered = _render_json(arguments)
             calls.append(ToolCall(id=f"dsweb_{index}", name=name, arguments=rendered))
 
+        finish_reason = "tool_calls" if calls else "stop"
+        if not terminal:
+            finish_reason = "incomplete"
         return ProviderReply(
             content="".join(parts).strip(),
             tool_calls=calls,
-            finish_reason="tool_calls" if calls else "stop",
+            finish_reason=finish_reason,
             usage=usage,
         )
 
@@ -1146,7 +1201,10 @@ class DeepSeekWebProtocolMixin:
             )
             try:
                 return self._ds_web_once(
-                    ask, tools, on_text=on_text, on_thinking=on_thinking
+                    ask,
+                    tools,
+                    on_text=on_text if attempt == 0 else None,
+                    on_thinking=on_thinking if attempt == 0 else None,
                 )
             except _ToolParseError as exc:
                 last_error = exc

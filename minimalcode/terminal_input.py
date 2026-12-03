@@ -103,6 +103,19 @@ def _visible(char: str) -> str:
     return char
 
 
+def _fit_prefix(prefix: str, width: int) -> str:
+    """Trim a prompt so even a one-cell terminal keeps the cursor in bounds."""
+    fitted: list[str] = []
+    used = 0
+    for char in prefix:
+        char_width = _char_width(char)
+        if char_width and used + char_width > width:
+            break
+        fitted.append(char)
+        used += char_width
+    return "".join(fitted)
+
+
 @dataclass(slots=True)
 class _Layout:
     rows: list[str]
@@ -126,7 +139,7 @@ def layout(
     newline_count = buffer.text.count("\n")
 
     for line_index, line in enumerate(buffer.text.split("\n")):
-        prefix = prompt if line_index == 0 else continuation
+        prefix = _fit_prefix(prompt if line_index == 0 else continuation, width)
         rows.append(prefix)
         row_index = len(rows) - 1
         column = _text_width(prefix)
@@ -300,6 +313,8 @@ class _Keys:
 
         sequence = ""
         for _ in range(16):
+            if not self.input_ready(timeout=0.02):
+                break
             nxt = self._read_char()
             sequence += nxt
             if nxt.isalpha() or nxt == "~":

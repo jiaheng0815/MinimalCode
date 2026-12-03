@@ -339,9 +339,12 @@ class OpenAICompatibleProvider(
             clean = {
                 key: value for key, value in message.items() if key != "attachments"
             }
+            attachments = message.get("attachments")
+            if not isinstance(attachments, list):
+                attachments = []
             ids = [
                 str(item.get("file_id"))
-                for item in message.get("attachments") or []
+                for item in attachments
                 if isinstance(item, dict) and item.get("file_id")
             ]
             content = clean.get("content")

@@ -168,6 +168,7 @@ def _coerce_provider_values(name: str, provider: dict[str, Any]) -> dict[str, An
         "require_api_key",
         "prompt_cache",
         "web_search",
+        "latest_reminder",
     ):
         if key in result:
             result[key] = _coerce_bool(result[key], f"provider {name!r} {key}")
@@ -400,7 +401,7 @@ def _validate_reminder(reminder: dict[str, Any], path: Path) -> None:
     if not isinstance(location, str):
         raise ConfigError(f"{path}: reminder.location must be a string")
     platform = reminder.get("platform")
-    if platform not in REMINDER_PLATFORMS:
+    if not isinstance(platform, str) or platform not in REMINDER_PLATFORMS:
         raise ConfigError(
             f"{path}: reminder.platform must be one of "
             f"{', '.join(sorted(REMINDER_PLATFORMS))}"
@@ -424,7 +425,7 @@ def _validate_safety_check(safety: dict[str, Any], path: Path, key: str) -> None
     otherwise run with no moderation at all.
     """
     level = safety.get("level")
-    if level not in SAFETY_LEVELS:
+    if not isinstance(level, str) or level not in SAFETY_LEVELS:
         raise ConfigError(
             f"{path}: {key}.level must be one of {', '.join(sorted(SAFETY_LEVELS))}"
         )
@@ -630,6 +631,10 @@ def _has_env_placeholder(value: Any) -> bool:
 
 def _validate_provider(name: str, provider: dict[str, Any], path: Path) -> None:
     protocol = provider.get("protocol", "openai_chat")
+    if not isinstance(protocol, str):
+        raise ConfigError(
+            f"{path}: provider {name!r} uses unsupported protocol {protocol!r}"
+        )
     if not _has_env_placeholder(protocol) and protocol not in {
         "openai_chat",
         "openai_responses",
@@ -670,6 +675,7 @@ def _validate_provider(name: str, provider: dict[str, Any], path: Path) -> None:
         "require_api_key",
         "prompt_cache",
         "web_search",
+        "latest_reminder",
     ):
         if (
             key in provider
@@ -724,6 +730,10 @@ def _validate_provider(name: str, provider: dict[str, Any], path: Path) -> None:
     if isinstance(provider.get("session_title"), dict):
         _validate_session_title(
             provider["session_title"], path, f"providers.{name}.session_title"
+        )
+    if isinstance(provider.get("safety_check"), dict):
+        _validate_safety_check(
+            provider["safety_check"], path, f"providers.{name}.safety_check"
         )
     if "thinking" in provider and not _has_env_placeholder(provider["thinking"]):
         # A provider may pin its own effort (a local model that only answers
@@ -986,15 +996,20 @@ class Settings:
         provider = providers.get(provider_name)
         if not isinstance(provider, dict):
             raise ConfigError(f"provider {provider_name!r} is not defined")
-        expanded = expand_env(copy.deepcopy(provider))
-        unresolved = _unresolved_env(expanded)
-        if unresolved is not None:
+        try:
+            expanded = expand_env(copy.deepcopy(provider))
+            unresolved = _unresolved_env(expanded)
+            if unresolved is not None:
+                raise ConfigError(
+                    f"provider {provider_name!r} has an unset environment variable: "
+                    f"{unresolved}"
+                )
+            expanded = _coerce_provider_values(provider_name, expanded)
+            _validate_provider(provider_name, expanded, self.source)
+        except RecursionError as exc:
             raise ConfigError(
-                f"provider {provider_name!r} has an unset environment variable: "
-                f"{unresolved}"
-            )
-        expanded = _coerce_provider_values(provider_name, expanded)
-        _validate_provider(provider_name, expanded, self.source)
+                f"provider {provider_name!r} configuration is nested too deeply"
+            ) from exc
         return provider_name, expanded
 
     def effective_provider(self, override: str | None = None) -> str:
@@ -1039,22 +1054,25 @@ def load_settings(
 
     try:
         raw = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ConfigError(f"cannot read {source}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"{source}: top-level value must be an object")
 
-    data = _deep_merge(DEFAULT_SETTINGS, raw)
-    unexpanded = {key: value for key, value in data.items() if key != "providers"}
-    placeholders = _placeholder_paths(unexpanded)
-    data = _expand_root_settings(data)
-    unresolved = _unresolved_env(
-        {key: value for key, value in data.items() if key != "providers"}
-    )
-    if unresolved is not None:
-        raise ConfigError(f"{source}: unset environment variable: {unresolved}")
-    _coerce_root_values(data, placeholders)
-    _validate(data, source)
+    try:
+        data = _deep_merge(DEFAULT_SETTINGS, raw)
+        unexpanded = {key: value for key, value in data.items() if key != "providers"}
+        placeholders = _placeholder_paths(unexpanded)
+        data = _expand_root_settings(data)
+        unresolved = _unresolved_env(
+            {key: value for key, value in data.items() if key != "providers"}
+        )
+        if unresolved is not None:
+            raise ConfigError(f"{source}: unset environment variable: {unresolved}")
+        _coerce_root_values(data, placeholders)
+        _validate(data, source)
+    except RecursionError as exc:
+        raise ConfigError(f"{source}: settings nesting is too deep") from exc
     return Settings(data=data, home=root, source=source, raw=raw)
 
 
@@ -1140,7 +1158,10 @@ def file_settings(settings: Settings) -> dict[str, Any]:
     Bundled defaults are merged in so the output is complete, and ``raw``
     values are returned unexpanded so ``${VAR}`` placeholders stay visible.
     """
-    return _deep_merge(DEFAULT_SETTINGS, copy.deepcopy(settings.raw or {}))
+    try:
+        return _deep_merge(DEFAULT_SETTINGS, copy.deepcopy(settings.raw or {}))
+    except RecursionError as exc:
+        raise ConfigError(f"{settings.source}: settings nesting is too deep") from exc
 
 
 def write_settings(data: dict[str, Any], home: str | Path | None = None) -> Path:
@@ -1152,9 +1173,13 @@ def write_settings(data: dict[str, Any], home: str | Path | None = None) -> Path
     root = home_dir(home)
     path = _ensure_home_layout(root)
     _validate(data, path)
-    pruned = _prune_defaults(data, DEFAULT_SETTINGS)
-    payload = {} if pruned is _OMIT else pruned
-    _atomic_write(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    try:
+        pruned = _prune_defaults(data, DEFAULT_SETTINGS)
+        payload = {} if pruned is _OMIT else pruned
+        text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ConfigError(f"cannot serialize settings: {exc}") from exc
+    _atomic_write(path, text)
     return path
 
 
@@ -1170,18 +1195,18 @@ def write_settings_document(
     """
     root = home_dir(home)
     path = _ensure_home_layout(root)
-    unexpanded = _deep_merge(DEFAULT_SETTINGS, copy.deepcopy(document))
-    placeholders = _placeholder_paths(
-        {key: value for key, value in unexpanded.items() if key != "providers"}
-    )
-    effective = _expand_root_settings(unexpanded)
-    _coerce_root_values(effective, placeholders)
-    _validate(effective, path)
-    pruned = _prune_defaults(document, DEFAULT_SETTINGS)
-    payload = {} if pruned is _OMIT else pruned
     try:
+        unexpanded = _deep_merge(DEFAULT_SETTINGS, copy.deepcopy(document))
+        placeholders = _placeholder_paths(
+            {key: value for key, value in unexpanded.items() if key != "providers"}
+        )
+        effective = _expand_root_settings(unexpanded)
+        _coerce_root_values(effective, placeholders)
+        _validate(effective, path)
+        pruned = _prune_defaults(document, DEFAULT_SETTINGS)
+        payload = {} if pruned is _OMIT else pruned
         text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ConfigError(f"cannot serialize settings: {exc}") from exc
     _atomic_write(path, text)
     return path

@@ -16,11 +16,14 @@ A report only compares agents that actually produced runs. When Pi is not
 installed the suite can still be run with `--agent minimalcode`, and the result
 file then says so instead of printing a `Pi 0/0` column.
 
-Current high-thinking result:
-[results-2026-10-24-deepseek-responses-high.md](results-2026-10-24-deepseek-responses-high.md).
+Results committed so far:
 
-Thirty-task medium coding result:
-[coding-suite-results-2026-10-24-high.md](coding-suite-results-2026-10-24-high.md).
+| Report | What it covers |
+|---|---|
+| [results-2026-10-24-deepseek-responses-high.md](results-2026-10-24-deepseek-responses-high.md) | Single tool-use task, `high` thinking, Pi vs MinimalCode |
+| [coding-suite-results-2026-10-24-high.md](coding-suite-results-2026-10-24-high.md) | 30-task suite, `high` thinking, Pi vs MinimalCode |
+| [coding-suite-results-2026-10-26-high.md](coding-suite-results-2026-10-26-high.md) | Same suite re-run two days later, Pi vs MinimalCode |
+| [coding-suite-results-2026-10-26-minimalcode.md](coding-suite-results-2026-10-26-minimalcode.md) | Same suite without Pi installed, so there is no comparison column |
 
 ## Thirty-task coding suite
 

@@ -9,8 +9,11 @@ is how a proxy bug could exist in one copy and not the others.
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
+import socket
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -31,6 +34,54 @@ RETRYABLE_CONNECTION_ERRORS = (
     httpx2.ConnectTimeout,
     httpx2.RemoteProtocolError,
 )
+
+_BODY_CHUNK_BYTES = 64 * 1024
+_MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_ERROR_RESPONSE_BYTES = 4 * 1024
+
+
+def _read_response_body(
+    response: httpx2.Response,
+    *,
+    limit: int,
+    deadline: float,
+    label: str,
+    monotonic: Callable[[], float] | None = None,
+) -> bytes:
+    """Buffer a streamed response under one byte cap and absolute deadline.
+
+    The cap is checked before extending the buffer, including when a custom
+    transport yields a chunk larger than the requested size. Callers own the
+    response and close it in a ``finally`` block on both success and failure.
+    """
+    clock = monotonic or time.monotonic
+    body = bytearray()
+    if clock() >= deadline:
+        raise httpx2.ReadError(
+            f"{label} response exceeded timeout_seconds: "
+            "the absolute deadline was reached"
+        )
+    try:
+        for chunk in response.iter_bytes(chunk_size=_BODY_CHUNK_BYTES):
+            if clock() >= deadline:
+                raise httpx2.ReadError(
+                    f"{label} response exceeded timeout_seconds: "
+                    "the absolute deadline was reached"
+                )
+            size = len(body) + len(chunk)
+            if size > limit:
+                raise httpx2.ReadError(
+                    f"{label} response exceeded the {limit}-byte body limit"
+                )
+            body.extend(chunk)
+        if clock() >= deadline:
+            raise httpx2.ReadError(
+                f"{label} response exceeded timeout_seconds: "
+                "the absolute deadline was reached"
+            )
+    except OSError as exc:
+        raise httpx2.ReadError(f"{label} response read failed: {exc}") from exc
+    return bytes(body)
 
 
 def connection_backoff(attempt: int) -> float:
@@ -76,9 +127,18 @@ def is_loopback_url(url: str) -> bool:
         # way it breaks 127.0.0.1.
         return True
     try:
-        return ipaddress.ip_address(lowered).is_loopback
+        address = ipaddress.ip_address(lowered)
     except ValueError:
-        return False
+        # ``inet_aton`` accepts the same abbreviated, integer, hexadecimal, and
+        # octal IPv4 spellings that the socket layer accepts. It is a numeric
+        # parser only: unlike ``getaddrinfo``, it never performs a DNS lookup.
+        try:
+            address = ipaddress.IPv4Address(socket.inet_aton(lowered))
+        except (OSError, ValueError):
+            return False
+    return address.is_loopback or (
+        isinstance(address, ipaddress.IPv4Address) and address.is_unspecified
+    )
 
 
 def merge_headers(*sources: Any) -> dict[str, Any]:
@@ -178,12 +238,21 @@ def post_json(
             break
         attempts += 1
         response: httpx2.Response | None = None
+        response_received = False
         try:
-            response = client.post(
-                url,
-                json=payload,
-                timeout=httpx2.Timeout(remaining, connect=min(20.0, remaining)),
-            )
+            try:
+                request = client.build_request(
+                    "POST",
+                    url,
+                    json=payload,
+                    timeout=httpx2.Timeout(remaining, connect=min(20.0, remaining)),
+                )
+            except (RecursionError, TypeError, ValueError) as exc:
+                raise ToolError(
+                    f"provider {label} request serialization failed: {exc}"
+                ) from exc
+            response = client.send(request, stream=True)
+            response_received = True
             if response.status_code in {429, 503} and not status_retried:
                 status_retried = True
                 status_code = response.status_code
@@ -216,18 +285,38 @@ def post_json(
                     "credentials and request data"
                 )
             if response.status_code >= 400:
-                detail = response.text[:2000]
+                body = _read_response_body(
+                    response,
+                    limit=_MAX_ERROR_RESPONSE_BYTES,
+                    deadline=budget_end,
+                    label=f"provider {label}",
+                    monotonic=time.monotonic,
+                )
+                detail = body.decode("utf-8", errors="replace")[:2000]
                 raise ToolError(
                     f"provider {label} request failed with HTTP "
                     f"{response.status_code}: {detail}"
                 )
+            body = _read_response_body(
+                response,
+                limit=_MAX_JSON_RESPONSE_BYTES,
+                deadline=budget_end,
+                label=f"provider {label}",
+                monotonic=time.monotonic,
+            )
             try:
-                data = response.json()
-            except ValueError as exc:
+                data = json.loads(body)
+            except (ValueError, RecursionError) as exc:
                 raise ToolError(
                     f"provider {label} request returned invalid JSON"
                 ) from exc
         except RETRYABLE_CONNECTION_ERRORS as exc:
+            if response_received:
+                # A protocol failure after headers may be a partial, billable
+                # answer. Never issue a second POST once a Response exists.
+                raise ToolError(
+                    f"provider {label} response read failed: {exc}"
+                ) from exc
             last_error = exc
             if attempts >= CONNECTION_ATTEMPTS:
                 break
@@ -239,7 +328,10 @@ def post_json(
                 time.sleep(delay)
             continue
         except (httpx2.HTTPError, httpx2.InvalidURL) as exc:
-            raise ToolError(f"provider {label} request failed: {exc}") from exc
+            operation = (
+                "response read failed" if response_received else "request failed"
+            )
+            raise ToolError(f"provider {label} {operation}: {exc}") from exc
         finally:
             if response is not None:
                 response.close()

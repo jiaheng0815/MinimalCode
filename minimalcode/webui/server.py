@@ -8,8 +8,12 @@ origin cannot drive a tool loop that executes commands in the workspace.
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
+import secrets
 import sys
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -32,7 +36,7 @@ _STATIC_TYPES = {
     "app.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
 }
-_LOOPBACK_NAMES = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+_LOOPBACK_NAMES = {"localhost"}
 _ASSET_CACHE: dict[str, bytes] = {}
 
 
@@ -81,7 +85,24 @@ def _authority(value: str) -> tuple[str, str] | None:
 
 
 def _is_loopback(host: str | None) -> bool:
-    return host is not None and host.lower() in _LOOPBACK_NAMES
+    if host is None:
+        return False
+    if host.lower() in _LOOPBACK_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _resolve_auth_token(auth_token: str | None, bind_host: str) -> str | None:
+    if auth_token is not None:
+        if not isinstance(auth_token, str) or not auth_token.strip():
+            raise ConfigError("authentication token must be a non-blank string")
+        return auth_token
+    if _is_loopback(bind_host):
+        return None
+    return secrets.token_urlsafe(32)
 
 
 class _EventStream:
@@ -94,8 +115,16 @@ class _EventStream:
     def send(self, event: str, data: dict[str, Any]) -> None:
         if self.closed:
             return
-        payload = json.dumps(data, ensure_ascii=False)
-        frame = f"event: {event}\ndata: {payload}\n\n".encode()
+        try:
+            payload = json.dumps(data, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            event = "error"
+            payload = json.dumps(
+                {"message": "the turn produced an event that could not be encoded"}
+            )
+        frame = f"event: {event}\ndata: {payload}\n\n".encode(
+            "utf-8", errors="backslashreplace"
+        )
         try:
             self.handler.wfile.write(frame)
             self.handler.wfile.flush()
@@ -131,7 +160,21 @@ class WebHandler(BaseHTTPRequestHandler):
         self._headers_sent = False
         path = urlsplit(self.path).path
         try:
+            if path.startswith("/api/") and not self._authenticated():
+                # The body has not been read. Closing prevents it from being
+                # interpreted as another request on this keep-alive socket, but
+                # Windows can reset the connection before the client reads the
+                # response when unread bytes remain. Drain ordinary API bodies
+                # first; an oversized body is left for the socket close.
+                self._discard_rejected_body()
+                self.close_connection = True
+                self._json(
+                    HTTPStatus.UNAUTHORIZED, {"error": "authentication required"}
+                )
+                return
             if not self._request_allowed():
+                self._discard_rejected_body()
+                self.close_connection = True
                 self._json(HTTPStatus.FORBIDDEN, {"error": "cross-origin request"})
                 return
             if method == "GET":
@@ -150,6 +193,11 @@ class WebHandler(BaseHTTPRequestHandler):
             OSError,
         ) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - every request gets a response
+            self._json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": f"{type(exc).__name__}: {exc}"},
+            )
 
     def _route_get(self, path: str) -> None:
         if path in {"/", "/index.html"}:
@@ -310,6 +358,31 @@ class WebHandler(BaseHTTPRequestHandler):
             # arrive as an event instead of an HTTP error the page would drop.
             stream.send("error", {"message": str(exc)})
 
+    def _authenticated(self) -> bool:
+        token = self.server.auth_token
+        if token is None:
+            return True
+        supplied = self.headers.get("X-MinimalCode-Token")
+        if supplied is None:
+            return False
+        return hmac.compare_digest(
+            supplied.encode("utf-8"), self.server._auth_token_bytes
+        )
+
+    def _discard_rejected_body(self) -> None:
+        """Read a bounded rejected body so closing cannot discard the reply."""
+        raw_length = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError:
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            return
+        try:
+            self.rfile.read(length)
+        except (OSError, ValueError):
+            return
+
     def _request_allowed(self) -> bool:
         """Refuse anything that is not this page talking to this server."""
         host = self.headers.get("Host", "")
@@ -369,7 +442,7 @@ class WebHandler(BaseHTTPRequestHandler):
         text = self.rfile.read(length).decode("utf-8", "replace")
         try:
             payload = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ValueError(f"invalid JSON body: {exc}") from exc
         if not isinstance(payload, dict):
             raise TypeError("request body must be a JSON object")
@@ -378,7 +451,12 @@ class WebHandler(BaseHTTPRequestHandler):
     # -- responses --------------------------------------------------------
 
     def _json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode()
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode(
+                "utf-8", errors="backslashreplace"
+            )
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"response is not serializable: {exc}") from exc
         self._bytes(body, "application/json; charset=utf-8", status)
 
     def _bytes(
@@ -395,6 +473,8 @@ class WebHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self._headers_sent = True
         if self.command != "HEAD":
@@ -402,7 +482,7 @@ class WebHandler(BaseHTTPRequestHandler):
 
 
 class WebServer(ThreadingHTTPServer):
-    """Threaded HTTP server that owns one runtime."""
+    """Threaded HTTP server that owns one runtime and bounded request slots."""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -413,22 +493,84 @@ class WebServer(ThreadingHTTPServer):
         runtime: WebRuntime,
         *,
         bind_host: str,
+        auth_token: str | None = None,
+        max_requests: int = 16,
     ) -> None:
+        if (
+            isinstance(max_requests, bool)
+            or not isinstance(max_requests, int)
+            or max_requests <= 0
+        ):
+            raise ConfigError("max_requests must be a positive integer")
         self.runtime = runtime
         self.bind_host = bind_host
+        self.auth_token = _resolve_auth_token(auth_token, bind_host)
+        self._auth_token_bytes = (
+            self.auth_token.encode("utf-8") if self.auth_token is not None else None
+        )
+        self.max_requests = max_requests
+        self._request_slots = threading.BoundedSemaphore(max_requests)
         super().__init__(address, WebHandler)
+
+    def process_request(self, request: Any, client_address: tuple[str, int]) -> None:
+        if not self._request_slots.acquire(blocking=False):
+            self._reject_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(
+        self, request: Any, client_address: tuple[str, int]
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
+
+    def _reject_request(self, request: Any) -> None:
+        """Refuse overflow in the accept thread without starting a handler."""
+        body = b'{"error":"too many active requests"}'
+        response = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "Cache-Control: no-store\r\n"
+            "\r\n"
+        ).encode("ascii") + body
+        try:
+            # This reply is tiny, but a peer that never reads must not hold the
+            # accept loop indefinitely.
+            request.settimeout(1.0)
+            request.sendall(response)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
 
 
 def create_server(
     runtime: WebRuntime,
     host: str = "127.0.0.1",
     port: int = 8090,
+    *,
+    auth_token: str | None = None,
+    max_requests: int = 16,
 ) -> WebServer:
     """Bind the web UI server without starting it (tests drive it directly)."""
     if not 0 <= port <= 65535:
         raise ConfigError(f"invalid port: {port}")
     try:
-        return WebServer((host, port), runtime, bind_host=host)
+        return WebServer(
+            (host, port),
+            runtime,
+            bind_host=host,
+            auth_token=auth_token,
+            max_requests=max_requests,
+        )
     except OSError as exc:
         raise ConfigError(f"cannot listen on {host}:{port}: {exc}") from exc
 
@@ -444,8 +586,10 @@ def serve(
     *,
     host: str = "127.0.0.1",
     port: int = 8090,
+    auth_token: str | None = None,
     provider: str | None = None,
     model: str | None = None,
+    thinking: str | None = None,
     read_only: bool = False,
     save_session: bool = True,
     output: TextIO | None = None,
@@ -457,19 +601,27 @@ def serve(
         workspace,
         provider=provider,
         model=model,
+        thinking=thinking,
         read_only=read_only,
         save_session=save_session,
     )
     try:
-        server = create_server(runtime, host, port)
+        server = create_server(runtime, host, port, auth_token=auth_token)
     except ConfigError:
         runtime.close()
         raise
     state = runtime.describe()
+    auth_notice = ""
+    if server.auth_token is not None:
+        auth_notice = (
+            f"\nAuthentication token (required for API access): {server.auth_token}\n"
+            "Append it to the page URL fragment as #token=<token>."
+        )
     print(
         f"MinimalCode web UI: {_display_url(host, server.server_address[1])}\n"
         f"workspace: {state['workspace']}\n"
-        f"provider: {state['provider']} ({state['protocol']}) model: {state['model']}",
+        f"provider: {state['provider']} ({state['protocol']}) model: {state['model']}"
+        f"{auth_notice}",
         file=stream,
         flush=True,
     )

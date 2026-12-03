@@ -1,6 +1,6 @@
 # Architecture
 
-Applies to MinimalCode 1.11.2.
+Applies to MinimalCode 1.11.3.
 
 MinimalCode keeps one process and one HTTP connection pool per run. There is no daemon, UI framework, embedded database, or background service.
 
@@ -30,9 +30,12 @@ CLI
 | `prompt.py` | Concise default prompt, `AGENTS.md` discovery, marked summary block merge |
 | `provider/` | OpenAI Chat/Responses and Anthropic Messages payloads, HTTP retries, and SSE parsing |
 | `web.py` | Agent-default standalone Search/Fetch API client |
+| `vision.py` | Provider-backed `read_image`: base64 data URL inlining, content-based format sniffing, clipboard image input, output cap |
+| `errors.py` | The shared exception hierarchy (`MinimalCodeError` with `ConfigError`, `ShellError`, `ProviderError`, `ToolError`, `ClipboardError`) |
 | `media.py` | Configurable provider OCR, speech, and document-parsing client |
 | `deepseek.py` | The DeepSeek-API-only capability set, Agent-vs-Chatbot web routing, `feature_source()` (which configured block runs the HTTP-call features), and the predicate that gates it |
 | `clipboard.py` | Cross-platform clipboard image reader (PowerShell, osascript, wl-paste, xclip) |
+| `importer.py` | `import-pi`: Pi settings discovery, provider/model/context-window migration, optional API-key copy |
 | `tools/` | Tool schemas, workspace-bound file/search/process tools, and dispatch |
 | `mcp/` | MCP client: JSON-RPC framing, stdio/HTTP/SSE transports, tool discovery, and the server manager |
 | `subagent.py` | Child `minimalcode -p` command construction, depth tracking |
@@ -61,6 +64,7 @@ submodule that defines and uses them.
 | `files.py` | `read`/`read_range`, `write`, `append_file`, atomic line-ending-preserving `edit`, post-write validation and rollback |
 | `search.py` | Bounded `rg`/Python search processes, smart-case, output parsing |
 | `search_tools.py` | `grep` and `find`, ignore globs, sandbox glob exclusions |
+| `process.py` | `shell` and `subagent`: command construction, sandbox entry, child exit code |
 | `remote.py` | Provider-backed `read_image`, plus the optional local `web_search` / `web_fetch` fallback |
 | `media_tools.py` | Provider-backed `ocr`, `transcribe`, `speech`, and the `/attach` document upload |
 | `validation.py` | Argument arity/type checks before a handler runs |
@@ -92,20 +96,15 @@ answers both questions separately: `active` gates the request-side features
 clients from that source, and `WebRuntime` does the same, so switching to another
 vendor keeps the media tools; vision stays on the chat provider because it
 describes the image the user is about to send.
-answers both questions separately: `active` gates the request-side features
-(server tools, documents, safety, titles), `available` gates the HTTP-call ones
-(OCR, speech, the standalone Search API). The CLI builds its `web` / `media`
-clients from that source, and `WebRuntime` does the same, so switching to another
-vendor keeps the media tools; vision stays on the chat provider because it
-describes the image the user is about to send.
 
 Reasoning is display-only except inside a tool loop. `ProviderReply.reasoning`
 accumulates the deltas the Chat parser already streams, and `as_message()` writes
-expects that field back on the follow-up request. `_chat_messages()` drops a
-stale field from a finished answer, both for a resumed session and for an
-older file that never had one. Anthropic Messages keeps its signature blocks on
-older file that never had one. Anthropic Messages keeps its signature blocks on
-the same tool-call message; a finished answer retains neither.
+it as `reasoning_content` on a tool-call assistant message, because the next
+request of that loop has to see the reasoning that asked for the call.
+`_chat_messages()` in `chat.py` drops a stale field from a finished answer, both
+for a resumed session and for an older file that never had one. Anthropic
+Messages keeps its signature blocks on the same tool-call message; a finished
+answer retains neither.
 
 ### `mcp/`
 
@@ -176,6 +175,7 @@ files inside `sessions/`. A folder is a label, never a move, so the JSONL the
 CLI resumes from is exactly the file the page wrote; deleting the conversation
 that is currently open also resets the runtime, so no live agent appends to a
 file that no longer exists.
+
 Reasoning is display-only and never enters the JSONL transcript, so
 `thinking.py` keeps one `<home>/webui/thinking.json` keyed by session id: each
 finished turn's blocks are matched back to its assistant message by answer text,
@@ -188,17 +188,17 @@ own preference (expanded by default, so it matches what the streaming view
 showed) and its title is the toggle: `setThinkingOpen()` is the only place that
 flips it, the preference lives in `localStorage`, and the title carries
 `role="button"`, `tabindex`, and `aria-expanded` so the keyboard reaches it too.
+
 The sider toggle lives inside the sider, so collapsing it would hide the only
 control that brings it back. The page therefore keeps its reopen affordance
-outside: the
-`mobile-menu` button that lives in `.main` (normally only shown by the narrow
-media query for the drawer) is displayed by `.sider[hidden] ~ .main
-.mobile-menu`, and `setSiderHidden()` is the single place that flips the state,
-so the two buttons can never disagree. Under 768px that button restores the
-sider before opening the drawer, because a sider left `hidden` by a wide window
-would otherwise stay `display: none`. The drawer itself is `.sider.sider-open`
-(`transform: translateX(0)`, nested in the narrow media query), which
-`openDrawer()` adds and `closeDrawer()` removes.
+outside: the `mobile-menu` button that lives in `.main` (normally only shown by
+the narrow media query for the drawer) is displayed by
+`.sider[hidden] ~ .main .mobile-menu`, and `setSiderHidden()` is the single
+place that flips the state, so the two buttons can never disagree. Under 768px
+that button restores the sider before opening the drawer, because a sider left
+`hidden` by a wide window would otherwise stay `display: none`. The drawer
+itself is `.sider.sider-open` (`transform: translateX(0)`, nested in the narrow
+media query), which `openDrawer()` adds and `closeDrawer()` removes.
 
 Every `function` in `app.js` is declared at the top level, and
 `test_page_script_declares_its_functions_at_top_level` enforces it by counting
@@ -211,21 +211,29 @@ data — a blank page rather than a broken detail.
 (`_begin_round`, `_write_delta`, `_write_thinking`, `_activity`,
 `_provider_notice`), so the tool loop, compaction, and usage accounting are the
 same code the terminal runs and no ANSI escape sequence can reach the browser.
+
 `Agent._begin_round` is a no-op the terminal inherits; the web agent turns it
 into a `round` event so the page renders one block per model request and can
 keep 思考 → 正文 → 工具 in that order instead of merging every round into two
-ever-growing areas. A settings write is a delta on the user's raw document, and
-the live `Settings` mapping is updated in place
-rather than reloaded, so `--sandbox-*` overrides given on the command line
-survive a model switch in the same process. A provider/model switch rebuilds the
-provider and tool runtime but keeps the loaded session (`Agent.switch_runtime`),
-which is what `/model` does in the terminal; reopening a recorded session
-instead adopts it and appends a `meta` event if the provider changed. The page
-can reach a tool loop, so the server binds loopback by default and refuses a
-request whose `Host` or `Origin` is not this server: `_authority()` compares the
-hostname *and* the port, because another app on loopback (a dev server on
-`:3000`, a page with an XSS hole) is a different origin and must not post to
-`/api/chat`.
+ever-growing areas.
+
+A settings write is a delta on the user's raw document, and the live `Settings`
+mapping is updated in place rather than reloaded, so `--sandbox-*` overrides
+given on the command line survive a model switch in the same process. A
+provider/model switch rebuilds the provider and tool runtime but keeps the
+loaded session (`Agent.switch_runtime`), which is what `/model` does in the
+terminal; reopening a recorded session instead adopts it and appends a `meta`
+event if the provider changed.
+
+The page can reach a tool loop, so the server binds loopback by default and
+refuses a request whose `Host` or `Origin` is not this server: `_authority()`
+compares the hostname *and* the port, because another app on loopback (a dev
+server on `:3000`, a page with an XSS hole) is a different origin and must not
+post to `/api/chat`. A non-loopback bind creates a random API token, prints it
+once, and requires it in `X-MinimalCode-Token` for every `/api/*` request; static
+assets stay public so the page can bootstrap without putting the secret in a
+request log. The page accepts the token in the URL fragment once, removes it
+from the address bar, and keeps it in memory.
 
 Every endpoint that changes the runtime takes `_mutate` before it looks at
 `_lock`, and `WebRuntime.chat()` takes the same gate right before it acquires the
@@ -269,7 +277,7 @@ The HTTP surface is deliberately small; every route below is loopback-only.
 
 | Route | Method | Purpose |
 |---|---|---|
-| `/`, `/app.css`, `/app.js` | GET | Page assets read from `webui/assets/` |
+| `/`, `/index.html`, `/app.css`, `/app.js`, `/favicon.ico` | GET | Page assets read from `webui/assets/`; `/favicon.ico` answers 204 so a browser tab costs no error |
 | `/api/state` | GET | Providers, protocols, models, workspace, key presence |
 | `/api/history` | GET | Current transcript with its reasoning attached |
 | `/api/sessions` | GET | Conversations and the folder index for this workspace |
@@ -304,6 +312,11 @@ tool that is running.
 Uploads take their own limits rather than the 1 MiB JSON body cap: documents
 100 MiB, audio 8 MiB, and an over-limit body closes the connection so the unread
 bytes cannot be parsed as the next request.
+
+The threaded server holds at most 16 active request slots. Overflow receives a
+small `503` directly from the accept thread, so an unauthenticated client
+cannot create unbounded handler threads even before it reaches the token check.
+
 ### `highlight/`
 
 | Module | Responsibility |
@@ -369,3 +382,12 @@ The 0.6 → 0.7 migration table is in [compatibility.md](compatibility.md).
   memory; SSE frames are written straight from the turn's own thread, so no
   queue sits between the agent and the socket and a closed tab costs one failed
   write instead of a stalled turn.
+
+## See also
+
+- [../README.md](../README.md): the user-facing introduction, CLI reference, and
+  the tool and provider tables.
+- [configuration.md](configuration.md): every setting, its default, and its
+  security boundary.
+- [compatibility.md](compatibility.md): the public surface, the file-by-file
+  version history, and the 0.6 → 0.7 migration tables.

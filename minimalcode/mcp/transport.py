@@ -19,9 +19,9 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urljoin
 
 import httpx2
@@ -36,6 +36,10 @@ _ERROR_BODY_CHARS = 2000
 # A successful response carries the whole result (or the whole tool list), so
 # it needs a generous cap; only the error path is limited to a short excerpt.
 _MAX_BODY_CHARS = 8 * 1024 * 1024
+_MAX_STDIO_LINE_CHARS = _MAX_BODY_CHARS
+_STDIO_DISCARD_CHARS = 64 * 1024
+_BODY_READ_CHUNK = 64 * 1024
+_QUEUE_SIZE = 256
 _CLOSE_GRACE_SECONDS = 3.0
 
 # Variables a stdio server needs to find its interpreter, its package cache,
@@ -77,6 +81,21 @@ _BASE_ENV_NAMES = frozenset(
         "XDG_DATA_HOME",
     )
 )
+
+
+def _queue_put(target: queue.Queue[Any], item: Any) -> bool:
+    """Enqueue without waiting; always make room for the closed sentinel."""
+    while True:
+        try:
+            target.put_nowait(item)
+            return True
+        except queue.Full:
+            if item is not _CLOSED:
+                return False
+            try:
+                target.get_nowait()
+            except queue.Empty:
+                continue
 
 
 def stdio_environment(
@@ -123,7 +142,8 @@ class StdioTransport:
         self.env = dict(env)
         self.label = label
         self._process: subprocess.Popen[str] | None = None
-        self._queue: queue.Queue[Any] = queue.Queue()
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=_QUEUE_SIZE)
+        self._queue_error: protocol.MCPError | None = None
         self._write_lock = threading.Lock()
         self._stderr: deque[str] = deque(maxlen=_STDERR_LINES)
         self._protocol_errors: deque[str] = deque(maxlen=3)
@@ -178,8 +198,8 @@ class StdioTransport:
         if item is _CLOSED:
             # Keep the sentinel so a later receive reports the same failure
             # instead of blocking until its own deadline.
-            self._queue.put(_CLOSED)
-            raise protocol.MCPError(self._closed_message())
+            _queue_put(self._queue, _CLOSED)
+            raise self._queue_error or protocol.MCPError(self._closed_message())
         return item
 
     def close(self) -> None:
@@ -208,13 +228,37 @@ class StdioTransport:
                     stream.close()
             except (OSError, ValueError):
                 pass
-        self._queue.put(_CLOSED)
+        _queue_put(self._queue, _CLOSED)
+
+    def _enqueue(self, item: Any) -> bool:
+        if _queue_put(self._queue, item):
+            return True
+        self._queue_error = protocol.MCPError("MCP stdio receive queue overflow")
+        self._protocol_errors.append("receive queue overflow; session failed")
+        _queue_put(self._queue, _CLOSED)
+        return False
+
+    def _bounded_lines(self, stream: TextIO, source: str) -> Iterator[str]:
+        while True:
+            line = stream.readline(_MAX_STDIO_LINE_CHARS + 1)
+            if not line:
+                return
+            if len(line) > _MAX_STDIO_LINE_CHARS and not (
+                len(line) == _MAX_STDIO_LINE_CHARS + 1 and line.endswith("\n")
+            ):
+                self._protocol_errors.append(
+                    f"{source} line exceeded {_MAX_STDIO_LINE_CHARS} characters"
+                )
+                while line and not line.endswith("\n"):
+                    line = stream.readline(_STDIO_DISCARD_CHARS)
+                continue
+            yield line
 
     def _read_stdout(self) -> None:
         process = self._process
         try:
             if process is not None and process.stdout is not None:
-                for line in process.stdout:
+                for line in self._bounded_lines(process.stdout, "stdout"):
                     line = line.strip()
                     if not line:
                         continue
@@ -226,17 +270,18 @@ class StdioTransport:
                         # session over one stray line.
                         self._protocol_errors.append(str(exc))
                         continue
-                    self._queue.put(message)
+                    if not self._enqueue(message):
+                        return
         except (OSError, ValueError):
             pass
         finally:
-            self._queue.put(_CLOSED)
+            _queue_put(self._queue, _CLOSED)
 
     def _read_stderr(self) -> None:
         process = self._process
         try:
             if process is not None and process.stderr is not None:
-                for line in process.stderr:
+                for line in self._bounded_lines(process.stderr, "stderr"):
                     text = line.strip()
                     if text:
                         self._stderr.append(text[:300])
@@ -271,7 +316,8 @@ class HTTPTransport:
         self._timeout = timeout
         self._trust_env = trust_env
         self._client: httpx2.Client | None = None
-        self._queue: queue.Queue[Any] = queue.Queue()
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=_QUEUE_SIZE)
+        self._queue_error: protocol.MCPError | None = None
         self._lock = threading.Lock()
         self._session_id: str | None = None
         self._protocol_version: str | None = None
@@ -329,7 +375,16 @@ class HTTPTransport:
             except httpx2.HTTPError as exc:
                 raise protocol.MCPError(f"HTTP request failed: {exc}") from exc
         for item in messages:
-            self._queue.put(item)
+            if not self._enqueue(item):
+                assert self._queue_error is not None
+                raise self._queue_error
+
+    def _enqueue(self, item: Any) -> bool:
+        if _queue_put(self._queue, item):
+            return True
+        self._queue_error = protocol.MCPError("MCP HTTP receive queue overflow")
+        _queue_put(self._queue, _CLOSED)
+        return False
 
     def receive(self, timeout: float) -> dict[str, Any] | None:
         try:
@@ -337,8 +392,8 @@ class HTTPTransport:
         except queue.Empty:
             return None
         if item is _CLOSED:
-            self._queue.put(_CLOSED)
-            raise protocol.MCPError("HTTP session is closed")
+            _queue_put(self._queue, _CLOSED)
+            raise self._queue_error or protocol.MCPError("HTTP session is closed")
         return item
 
     def close(self) -> None:
@@ -346,7 +401,7 @@ class HTTPTransport:
         self._client = None
         if client is not None:
             client.close()
-        self._queue.put(_CLOSED)
+        _queue_put(self._queue, _CLOSED)
 
     def _remember_session(self, response: httpx2.Response) -> None:
         session_id = response.headers.get("mcp-session-id")
@@ -372,7 +427,7 @@ class SSETransport:
         self._startup_timeout = startup_timeout
         self._trust_env = trust_env
         self._client: httpx2.Client | None = None
-        self._queue: queue.Queue[Any] = queue.Queue()
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=_QUEUE_SIZE)
         self._post_url: str | None = None
         self._error: protocol.MCPError | None = None
         self._closed = False
@@ -410,23 +465,29 @@ class SSETransport:
         body = protocol.encode_message(message)
         with self._lock:
             try:
-                response = client.post(
+                with client.stream(
+                    "POST",
                     self._post_url,
                     content=body.encode("utf-8"),
                     headers=headers,
                     timeout=self._timeout,
-                )
+                ) as response:
+                    if response.status_code >= 400:
+                        detail = _read_body(response)
+                        suffix = f": {detail}" if detail else ""
+                        raise protocol.MCPError(
+                            f"HTTP {response.status_code} from MCP server{suffix}"
+                        )
+                    _drain(response)
             except httpx2.HTTPError as exc:
                 raise protocol.MCPError(f"HTTP request failed: {exc}") from exc
-        try:
-            if response.status_code >= 400:
-                detail = _read_body(response)
-                suffix = f": {detail}" if detail else ""
-                raise protocol.MCPError(
-                    f"HTTP {response.status_code} from MCP server{suffix}"
-                )
-        finally:
-            response.close()
+
+    def _enqueue(self, item: Any) -> bool:
+        if _queue_put(self._queue, item):
+            return True
+        self._error = protocol.MCPError("MCP SSE receive queue overflow")
+        _queue_put(self._queue, _CLOSED)
+        return False
 
     def receive(self, timeout: float) -> dict[str, Any] | None:
         try:
@@ -434,7 +495,7 @@ class SSETransport:
         except queue.Empty:
             return None
         if item is _CLOSED:
-            self._queue.put(_CLOSED)
+            _queue_put(self._queue, _CLOSED)
             raise self._error or protocol.MCPError("SSE stream closed")
         return item
 
@@ -444,7 +505,7 @@ class SSETransport:
         self._client = None
         if client is not None:
             client.close()
-        self._queue.put(_CLOSED)
+        _queue_put(self._queue, _CLOSED)
 
     def _read_stream(self) -> None:
         client = self._client
@@ -477,13 +538,15 @@ class SSETransport:
                             return
                         self._dispatch(event, payload)
                         event = None
+                        if self._error is not None:
+                            return
         except httpx2.HTTPError as exc:
             if not self._closed:
                 self._error = protocol.MCPError(f"SSE stream failed: {exc}")
         except protocol.MCPError as exc:
             self._error = exc
         finally:
-            self._queue.put(_CLOSED)
+            _queue_put(self._queue, _CLOSED)
 
     def _dispatch(self, event: str | None, payload: str) -> None:
         if not payload.strip():
@@ -492,18 +555,21 @@ class SSETransport:
             self._post_url = urljoin(self.url, payload.strip())
             return
         try:
-            self._queue.put(protocol.decode_message(payload))
+            message = protocol.decode_message(payload)
         except protocol.MCPError as exc:
             self._error = exc
+            return
+        self._enqueue(message)
 
 
 def _read_body(response: httpx2.Response, limit: int = _ERROR_BODY_CHARS) -> str:
     """Read at most ``limit`` characters of a response body."""
     try:
         chunks = bytearray()
-        for chunk in response.iter_bytes():
-            chunks.extend(chunk)
-            if len(chunks) >= limit:
+        for chunk in response.iter_bytes(chunk_size=_BODY_READ_CHUNK):
+            remaining = limit + 1 - len(chunks)
+            chunks.extend(chunk[:remaining])
+            if len(chunks) > limit:
                 break
         return chunks[:limit].decode("utf-8", errors="replace").strip()
     except (httpx2.HTTPError, OSError, ValueError):
@@ -521,7 +587,7 @@ def _payload_messages(text: str) -> list[dict[str, Any]]:
         return []
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise protocol.MCPError(f"invalid JSON response: {exc}") from exc
     if isinstance(payload, dict):
         payload = [payload]
@@ -556,11 +622,20 @@ def _read_sse(
         payload = "\n".join(data)
         data = []
         for message in _payload_messages(payload):
+            if len(messages) >= _QUEUE_SIZE:
+                raise protocol.MCPError(
+                    "HTTP SSE response exceeded the receive queue bound"
+                )
             messages.append(message)
             if "method" not in message and message.get("id") == expect_id:
                 return messages
     if data:
-        messages.extend(_payload_messages("\n".join(data)))
+        pending = _payload_messages("\n".join(data))
+        if len(messages) + len(pending) > _QUEUE_SIZE:
+            raise protocol.MCPError(
+                "HTTP SSE response exceeded the receive queue bound"
+            )
+        messages.extend(pending)
     return messages
 
 

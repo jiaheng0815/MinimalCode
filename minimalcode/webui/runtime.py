@@ -7,6 +7,8 @@ the web UI cannot widen the sandbox, the tool allowlist, or the file boundary.
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import os
 import string
 import threading
@@ -25,6 +27,7 @@ from ..config import (
 )
 from ..errors import MinimalCodeError
 from ..highlight import strip_ansi
+from ..httpclient import is_loopback_url
 from ..media import ProviderMediaClient
 from ..provider import create_provider
 from ..session import Session, SessionStore
@@ -69,7 +72,7 @@ def _merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
 def _is_loopback_url(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    return any(token in value for token in ("//127.0.0.1", "//localhost", "//[::1]"))
+    return is_loopback_url(value)
 
 
 def _valid_provider_name(name: str) -> bool:
@@ -244,6 +247,7 @@ class WebRuntime:
         *,
         provider: str | None = None,
         model: str | None = None,
+        thinking: str | None = None,
         read_only: bool = False,
         save_session: bool = True,
     ):
@@ -267,7 +271,7 @@ class WebRuntime:
         # A session picked in the sidebar; adopted instead of a new one when the
         # agent is next built.
         self._resume: Session | None = None
-        self._thinking = ""
+        self._thinking = (thinking or "").strip()
         # The composer's 联网 switch: DeepSeek's server-side web tools are
         # declared only while it is on, so a turn never searches by surprise.
         self._web_search = False
@@ -550,8 +554,16 @@ class WebRuntime:
         if not any(row["id"] == identifier for row in self.sessions()):
             # The sidebar only lists this workspace, so nothing else is in reach.
             raise ConfigError(f"unknown session: {identifier}")
+        workspace = os.path.normcase(str(self.workspace))
         recorded = next(
-            (row for row in self.store.list() if row["session_id"] == identifier), None
+            (
+                row
+                for row in self.store.list()
+                if row["session_id"] == identifier
+                and row.get("workspace")
+                and os.path.normcase(str(row["workspace"])) == workspace
+            ),
+            None,
         )
         if recorded is None:
             raise ConfigError(f"unknown session: {identifier}")
@@ -603,8 +615,13 @@ class WebRuntime:
         """Turn the composer's 深度思考 switch on or off."""
         if not isinstance(enabled, bool):
             raise ConfigError("thinking must be a boolean")
+        previous = self._thinking
         self._thinking = "" if enabled else "none"
-        self._reload_agent()
+        try:
+            self._reload_agent()
+        except BaseException:
+            self._thinking = previous
+            raise
         return self.describe()
 
     def _apply_switches(self, provider: Any) -> None:
@@ -688,9 +705,17 @@ class WebRuntime:
             raise ConfigError(
                 capability.get("reason") or "web search is not available here"
             )
+        previous = self._web_search
         self._web_search = enabled
-        if self._provider is not None:
-            self._apply_switches(self._provider)
+        provider = self._provider
+        if provider is not None:
+            try:
+                self._apply_switches(provider)
+            except BaseException:
+                self._web_search = previous
+                with contextlib.suppress(Exception):
+                    self._apply_switches(provider)
+                raise
         return self.describe()
 
     @_mutating
@@ -709,9 +734,17 @@ class WebRuntime:
                 or capability.get("reason")
                 or "content safety is not available here"
             )
+        previous = self._safety
         self._safety = "high" if enabled else "low"
-        if self._provider is not None:
-            self._apply_switches(self._provider)
+        provider = self._provider
+        if provider is not None:
+            try:
+                self._apply_switches(provider)
+            except BaseException:
+                self._safety = previous
+                with contextlib.suppress(Exception):
+                    self._apply_switches(provider)
+                raise
         return self.describe()
 
     @_mutating
@@ -829,7 +862,9 @@ class WebRuntime:
         ):
             raise ConfigError(f"unknown provider: {name!r}")
         protocol = payload.get("protocol")
-        if protocol is not None and protocol not in PROTOCOLS:
+        if protocol is not None and (
+            not isinstance(protocol, str) or protocol not in PROTOCOLS
+        ):
             raise ConfigError(f"unsupported protocol: {protocol!r}")
         model = payload.get("model")
         if model is not None:
@@ -877,24 +912,106 @@ class WebRuntime:
                 block["require_api_key"] = False
         if block:
             updates["providers"] = {target: block}
-            if custom or self._persistable(target):
-                document = _merge(dict(self.settings.raw or {}), updates)
-                write_settings_document(document, self.settings.home)
-                self.settings.raw = document
-            self.settings.data = _merge(self.settings.data, updates)
-        previous = (self.provider_name, self.model)
-        if name:
-            self.provider_name = name
-        if model:
-            self.model = model
+        persist = bool(block and (custom or self._persistable(target)))
+        document = (
+            _merge(dict(self.settings.raw or {}), updates)
+            if persist
+            else copy.deepcopy(self.settings.raw or {})
+        )
+        effective = _merge(self.settings.data, updates)
+        candidate = Settings(
+            data=effective,
+            home=self.settings.home,
+            source=self.settings.source,
+            raw=document,
+        )
+
+        settings_before = self.settings
+        provider_name_before = self.provider_name
+        model_before = self.model
+        provider_before = self._provider
+        media_before = self._media
+        safety_before = self._safety
+        self.settings = candidate
+        self.provider_name = name or provider_name_before
+        self.model = model or model_before
+        self._provider = None
+        self._media = None
         try:
-            self._reload_agent()
-        except Exception:
-            # The new selection could not be built (missing key, unset ${VAR},
-            # unreachable preset). The page shows the error, and the runtime
-            # keeps reporting the provider the live agent is really using.
-            self.provider_name, self.model = previous
+            provider, built_name, built_model, clients, tools = self._build()
+            built_provider = self._provider
+            built_media = self._media
+            built_safety = self._safety
+        except BaseException:
+            # A rejected selection must leave both the file and the live
+            # Settings object exactly as they were.
+            self.settings = settings_before
+            self.provider_name = provider_name_before
+            self.model = model_before
+            self._provider = provider_before
+            self._media = media_before
+            self._safety = safety_before
             raise
+
+        self.settings = settings_before
+        self.provider_name = provider_name_before
+        self.model = model_before
+        self._provider = provider_before
+        self._media = media_before
+        self._safety = safety_before
+
+        def close_candidate() -> None:
+            for client in clients:
+                client.close()
+            provider.close()
+            manager = getattr(tools, "mcp", None)
+            if manager is not None:
+                manager.close()
+
+        agent = self._agent
+        old_provider = agent.provider if agent is not None else None
+        old_tools = agent.tools if agent is not None else None
+        old_clients = self._clients
+        old_mcp = getattr(old_tools, "mcp", None) if old_tools is not None else None
+        if agent is not None:
+            try:
+                agent.switch_runtime(provider, tools)
+                self._apply_switches(provider)
+            except BaseException:
+                if agent.provider is provider:
+                    agent.switch_runtime(old_provider, old_tools)
+                close_candidate()
+                self._safety = safety_before
+                raise
+        try:
+            if persist:
+                write_settings_document(document, settings_before.home)
+        except BaseException:
+            if agent is not None and agent.provider is provider:
+                agent.switch_runtime(old_provider, old_tools)
+            close_candidate()
+            self._safety = safety_before
+            raise
+
+        settings_before.raw = document
+        settings_before.data = effective
+        self.provider_name, self.model = built_name, built_model
+        self._safety = built_safety
+        if agent is None:
+            # The next request builds from the now-validated settings. These
+            # clients were only needed to prove that selection can be built.
+            close_candidate()
+            return self.describe()
+
+        self._provider = built_provider
+        self._media = built_media
+        self._clients = clients
+        for client in old_clients:
+            client.close()
+        if old_provider is not None:
+            old_provider.close()
+        if old_mcp is not None:
+            old_mcp.close()
         return self.describe()
 
     def _persistable(self, name: str) -> bool:
@@ -1079,74 +1196,110 @@ class WebRuntime:
         stays on the chat provider: it is the block that describes the image the
         user is about to send.
         """
-        provider, name, model = create_provider(
-            self.settings,
-            provider_name=self.provider_name or None,
-            model=self.model or None,
-            thinking=self._thinking or None,
-        )
-        source = self._feature_source()
-        source_name, source_config = (
-            source if source is not None else (name, provider.config)
-        )
-        # A provider that brought its own `web_tools` keeps them; otherwise the
-        # DeepSeek block's standalone Search/Fetch API is the local web path.
-        web_config = (
-            provider.config
-            if isinstance(provider.config.get("web_tools"), dict)
-            else source_config
-        )
-        web_client = ProviderWebClient(name, web_config)
-        vision_client = ProviderVisionClient(name, provider.config, model=model)
-        media_client = ProviderMediaClient(source_name, source_config)
-        tools = ToolRuntime(
-            self.settings,
-            self.workspace,
-            self._shell,
-            web_client=web_client,
-            vision_client=vision_client,
-            media_client=media_client,
-            server_tools=(),
-            provider_name=name,
-            model=model,
-            thinking=provider.thinking,
-            read_only=self.read_only,
-        )
-        clients = [web_client, vision_client, media_client]
-        # A composer switch turned on before the first turn has to reach the
-        # provider that will carry it. The runtime then follows the provider, so
-        # the advertised schemas and the dispatcher agree from the first request.
-        self._apply_switches(provider)
-        tools.server_tools = tuple(getattr(provider, "server_tools", ()))
-        self._provider = provider
-        self._media = media_client if media_client.enabled else None
-        return provider, name, model, clients, tools
+        provider: Any = None
+        clients: list[Any] = []
+        tools: ToolRuntime | None = None
+        try:
+            provider, name, model = create_provider(
+                self.settings,
+                provider_name=self.provider_name or None,
+                model=self.model or None,
+                thinking=self._thinking or None,
+            )
+            source = self._feature_source()
+            source_name, source_config = (
+                source if source is not None else (name, provider.config)
+            )
+            # A provider that brought its own `web_tools` keeps them; otherwise
+            # the DeepSeek block's standalone Search/Fetch API is the local path.
+            web_config = (
+                provider.config
+                if isinstance(provider.config.get("web_tools"), dict)
+                else source_config
+            )
+            web_client = ProviderWebClient(name, web_config)
+            clients.append(web_client)
+            vision_client = ProviderVisionClient(name, provider.config, model=model)
+            clients.append(vision_client)
+            media_client = ProviderMediaClient(source_name, source_config)
+            clients.append(media_client)
+            tools = ToolRuntime(
+                self.settings,
+                self.workspace,
+                self._shell,
+                web_client=web_client,
+                vision_client=vision_client,
+                media_client=media_client,
+                server_tools=(),
+                provider_name=name,
+                model=model,
+                thinking=provider.thinking,
+                read_only=self.read_only,
+            )
+            # A composer switch turned on before the first turn has to reach the
+            # provider that will carry it. The runtime then follows the provider,
+            # so schemas and dispatch agree from the first request.
+            self._apply_switches(provider)
+            tools.server_tools = tuple(getattr(provider, "server_tools", ()))
+            self._provider = provider
+            self._media = media_client if media_client.enabled else None
+            return provider, name, model, clients, tools
+        except BaseException:
+            if tools is not None:
+                manager = getattr(tools, "mcp", None)
+                if manager is not None:
+                    manager.close()
+            for client in clients:
+                client.close()
+            if provider is not None:
+                provider.close()
+            raise
 
     def _ensure_agent(self) -> WebAgent:
         if self._agent is not None:
             return self._agent
         if not self.workspace.is_dir():
             raise ConfigError(f"workspace is no longer a directory: {self.workspace}")
+        safety_before = self._safety
         provider, name, model, clients, tools = self._build()
-        resumed, self._resume = self._resume, None
-        if resumed is not None:
-            session = resumed
-            self._record_switch(session, name, model)
-        else:
-            save = bool(self.settings.get("session.save", True)) and self.save_session
-            session = self.store.create(
-                self.workspace, provider=name, model=model, save=save
+        resumed = self._resume
+        try:
+            if resumed is not None:
+                session = resumed
+                self._record_switch(session, name, model)
+            else:
+                save = (
+                    bool(self.settings.get("session.save", True)) and self.save_session
+                )
+                session = self.store.create(
+                    self.workspace, provider=name, model=model, save=save
+                )
+            # The runtime's own ``_emit`` dispatches to whichever socket is open
+            # for the current turn, so one agent serves every request.
+            agent = WebAgent(
+                emit=self._emit,
+                settings=self.settings,
+                provider=provider,
+                session=session,
+                tool_runtime=tools,
+                shell=self._shell,
             )
-        # The runtime's own ``_emit`` dispatches to whichever socket is open for
-        # the current turn, so one agent serves every request.
-        agent = WebAgent(
-            emit=self._emit,
-            settings=self.settings,
-            provider=provider,
-            session=session,
-            tool_runtime=tools,
-            shell=self._shell,
-        )
+        except BaseException:
+            # Building the transcript or agent can fail after the provider and
+            # MCP servers are live. None of those handles belong to the runtime
+            # yet, so close the complete candidate before propagating the error.
+            self._resume = resumed
+            self._provider = None
+            self._media = None
+            self._safety = safety_before
+            for client in reversed(clients):
+                client.close()
+            manager = getattr(tools, "mcp", None)
+            if manager is not None:
+                manager.close()
+            provider.close()
+            raise
+        self._resume = None
         self.provider_name, self.model = name, model
         self._agent = agent
         self._session = session
@@ -1180,11 +1333,32 @@ class WebRuntime:
         if agent is None:
             return
         old_provider = agent.provider
+        old_tools = agent.tools
+        old_handle = self._provider
+        old_media = self._media
+        old_safety = self._safety
         old_clients = self._clients
         old_mcp = getattr(agent.tools, "mcp", None)
         provider, name, model, clients, tools = self._build()
-        agent.switch_runtime(provider, tools)
+        built_media = self._media
+        try:
+            agent.switch_runtime(provider, tools)
+        except BaseException:
+            if agent.provider is provider:
+                agent.switch_runtime(old_provider, old_tools)
+            self._provider = old_handle
+            self._media = old_media
+            self._safety = old_safety
+            for client in reversed(clients):
+                client.close()
+            manager = getattr(tools, "mcp", None)
+            if manager is not None:
+                manager.close()
+            provider.close()
+            raise
         self.provider_name, self.model = name, model
+        self._provider = provider
+        self._media = built_media
         self._clients = clients
         for client in old_clients:
             client.close()
@@ -1202,16 +1376,18 @@ class WebRuntime:
         # The queued uploads belong to the agent that was just dropped: their
         # `file_id`s are still valid, but nothing would attach them now.
         self._attachments = []
+        provider = self._provider
         self._provider = None
         self._media = None
-        if agent is None:
-            return
-        provider = agent.provider
-        mcp_manager = getattr(agent.tools, "mcp", None)
-        agent.close()
+        mcp_manager = None
+        if agent is not None:
+            provider = agent.provider
+            mcp_manager = getattr(agent.tools, "mcp", None)
+            agent.close()
         for client in clients:
             client.close()
-        provider.close()
+        if provider is not None:
+            provider.close()
         if mcp_manager is not None:
             # A stdio MCP server is a child process; leaving it behind while the
             # browser moves to another folder would keep it alive.

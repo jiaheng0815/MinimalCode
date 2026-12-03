@@ -35,5 +35,29 @@ jobs:
       - run: python -m compileall -q minimalcode tests main.py
       - run: ruff check minimalcode tests benchmarks main.py
       - run: ruff format --check minimalcode tests benchmarks main.py
-      - run: python -m pip wheel . --no-deps -w dist
-      - run: python -c "import glob, zipfile; names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist(); required = {'minimalcode/defaults.json', 'minimalcode/provider/sha3_wasm_bg.wasm'}; assert required <= set(names), names"
+      - shell: bash
+        run: |
+          wheel_dir="$(mktemp -d)"
+          python -m pip wheel . --no-deps --wheel-dir "$wheel_dir"
+          python - "$wheel_dir" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          from minimalcode import __version__
+
+          wheels = list(Path(sys.argv[1]).glob("*.whl"))
+          assert len(wheels) == 1, wheels
+          wheel = wheels[0]
+          assert wheel.name.split("-")[1] == __version__, wheel.name
+          required = {
+              "minimalcode/defaults.json",
+              "minimalcode/provider/sha3_wasm_bg.wasm",
+              "minimalcode/webui/assets/index.html",
+              "minimalcode/webui/assets/app.css",
+              "minimalcode/webui/assets/app.js",
+          }
+          with zipfile.ZipFile(wheel) as archive:
+              missing = required - set(archive.namelist())
+              assert not missing, sorted(missing)
+          PY

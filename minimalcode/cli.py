@@ -500,7 +500,6 @@ def _management_command(argv: Sequence[str]) -> int | None:
                 line = f"{line}  {row['title']}"
             print(sanitize_terminal_text(line))
         return 0
-        return 0
 
     if command == "shell":
         from .shell import detect_shell
@@ -1731,6 +1730,7 @@ def run(argv: Sequence[str] | None = None) -> int:
             port=args.web_port,
             provider=args.provider,
             model=args.model,
+            thinking=args.thinking or (env_config.thinking if env_config else None),
             read_only=args.read_only,
             save_session=not args.no_session,
         )

@@ -17,6 +17,8 @@ from .highlight import (
 )
 from .prompt import build_system_prompt, merge_agents_summary
 from .provider import OpenAICompatibleProvider, ProviderError, ToolCall
+from .provider.types import _validate_tool_call_ids
+from .reminder import supports_reminder
 from .session import Session
 from .shell import ShellSpec
 from .tools import ToolError, ToolRuntime, available_tool_schemas, tool_result_text
@@ -83,6 +85,7 @@ _INCOMPLETE_FINISH_REASONS = {
     "failed",
     "cancelled",
     "canceled",
+    "incomplete",
     "incomplete_stream",
     "in_progress",
     "queued",
@@ -193,39 +196,86 @@ def _repair_tool_history(
             # it is a protocol error for every OpenAI-compatible server.
             changed = True
             continue
+        current = dict(message)
+        raw_calls = current.get("tool_calls")
         if (
             role == "assistant"
-            and message.get("content") is None
-            and (
-                not isinstance(message.get("tool_calls"), list)
-                or not message["tool_calls"]
-            )
+            and "tool_calls" in current
+            and not isinstance(raw_calls, list)
+        ):
+            current.pop("tool_calls", None)
+            current.pop("provider_content", None)
+            changed = True
+            raw_calls = None
+        if role == "assistant" and isinstance(raw_calls, list):
+            call_order = []
+            call_names = {}
+            normalized_calls: list[dict[str, Any]] = []
+            invalid_call = False
+            for call in raw_calls:
+                if not isinstance(call, dict):
+                    invalid_call = True
+                    continue
+                raw_id = call.get("id")
+                call_id = str(raw_id).strip() if raw_id is not None else ""
+                if not call_id or call_id in call_names:
+                    invalid_call = True
+                    continue
+                function = call.get("function")
+                if isinstance(function, dict):
+                    name = str(function.get("name") or "").strip()
+                    arguments = function.get("arguments")
+                elif isinstance(function, str):
+                    # Some damaged transcripts stored the tool name itself in
+                    # `function`. Recover the call with empty arguments so its
+                    # result can be paired without sending the invalid string.
+                    name = function.strip()
+                    arguments = "{}"
+                    invalid_call = True
+                else:
+                    name = ""
+                    arguments = "{}"
+                if not name:
+                    invalid_call = True
+                    continue
+                if not isinstance(arguments, str) or not arguments.strip():
+                    arguments = "{}"
+                    invalid_call = True
+                normalized_function = (
+                    dict(function) if isinstance(function, dict) else {}
+                )
+                normalized_function["name"] = name
+                normalized_function["arguments"] = arguments
+                normalized_call = dict(call)
+                normalized_call["id"] = call_id
+                if not isinstance(normalized_call.get("type"), str):
+                    normalized_call["type"] = "function"
+                normalized_call["function"] = normalized_function
+                call_order.append(call_id)
+                call_names[call_id] = name
+                normalized_calls.append(normalized_call)
+            if (
+                invalid_call
+                or len(normalized_calls) != len(raw_calls)
+                or normalized_calls != raw_calls
+            ):
+                current["tool_calls"] = normalized_calls
+                changed = True
+            if invalid_call:
+                # Preserved provider blocks can describe a call that no longer
+                # survives normalization. Rebuild from the valid Chat history
+                # instead of replaying an orphaned tool_use.
+                current.pop("provider_content", None)
+        if (
+            role == "assistant"
+            and current.get("content") is None
+            and not current.get("tool_calls")
         ):
             # Older sessions stored an empty reply as null content. Providers
             # reject that shape on the next request, so repair it in place.
-            repaired.append({**message, "content": ""})
+            current["content"] = ""
             changed = True
-        else:
-            repaired.append(dict(message))
-        if role == "assistant" and isinstance(message.get("tool_calls"), list):
-            call_order = []
-            call_names = {}
-            for call in message["tool_calls"]:
-                if not isinstance(call, dict):
-                    continue
-                call_id = str(call.get("id") or "")
-                function = call.get("function")
-                # A hand-edited session file can carry a non-object `function`;
-                # reading it with `.get` raised AttributeError before any turn ran.
-                name = (
-                    str(function.get("name") or "")
-                    if isinstance(function, dict)
-                    else ""
-                )
-                if call_id:
-                    if call_id not in call_names:
-                        call_order.append(call_id)
-                    call_names[call_id] = name
+        repaired.append(current)
     flush_block()
     return repaired, changed
 
@@ -447,7 +497,14 @@ class Agent:
         return [{"role": "system", "content": self._system_prompt}]
 
     def _messages(self) -> list[dict[str, Any]]:
-        return [*self._system_messages(), *self.session.messages]
+        history = self.session.messages
+        if not supports_reminder(getattr(self.provider, "protocol", None)):
+            history = [
+                message
+                for message in history
+                if message.get("role") != "latest_reminder"
+            ]
+        return [*self._system_messages(), *history]
 
     def _accumulate_usage(
         self,
@@ -585,6 +642,8 @@ class Agent:
             arguments = json.loads(raw_arguments or "{}")
         except json.JSONDecodeError as exc:
             raise ToolError(f"invalid tool JSON: {exc}") from exc
+        except RecursionError as exc:
+            raise ToolError("tool JSON is too deeply nested") from exc
         if not isinstance(arguments, dict):
             raise ToolError("tool arguments must be an object")
         return arguments
@@ -651,8 +710,13 @@ class Agent:
         and a server that was down at startup), and the schema list is built
         once per runtime, so the user triggers this explicitly from ``/mcp``.
         """
-        manager = getattr(self.tools, "mcp", None)
-        added = manager.refresh() if manager is not None else []
+        refresh = getattr(self.tools, "refresh_tools", None)
+        if callable(refresh):
+            added = refresh()
+        else:
+            # Lightweight test doubles may expose only the manager facade.
+            manager = getattr(self.tools, "mcp", None)
+            added = manager.refresh() if manager is not None else []
         self.tool_schemas = self._tool_schemas(self.tools)
         return added
 
@@ -792,6 +856,8 @@ class Agent:
         """
         if not getattr(self.provider, "latest_reminder_enabled", False):
             return None
+        if not supports_reminder(getattr(self.provider, "protocol", None)):
+            return None
         content = self.settings.reminder()
         if not content:
             return None
@@ -853,6 +919,7 @@ class Agent:
                 reply = self.provider.stream_chat(messages, **stream_kwargs)
             finally:
                 self._finish_delta()
+            _validate_tool_call_ids(reply.tool_calls)
             if reply.title:
                 self.session.set_title(reply.title)
             self._accumulate_usage(reply.usage, messages, reply.content)
@@ -1150,7 +1217,12 @@ class Agent:
             role = str(message.get("role", "unknown"))
             content = message.get("content")
             if isinstance(content, list):
-                content = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
+                try:
+                    content = json.dumps(
+                        content, ensure_ascii=False, separators=(",", ":")
+                    )
+                except (TypeError, ValueError, RecursionError):
+                    content = "<content could not be serialized>"
             lines.append(f"{role.upper()}: {content or ''}")
             calls = message.get("tool_calls")
             if isinstance(calls, list):

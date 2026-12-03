@@ -268,6 +268,9 @@ class AnthropicEnvCliTests(unittest.TestCase):
             workspace.mkdir()
             env = _env()
             env.pop("ANTHROPIC_AUTH_TOKEN")
+            # An ambient API key would otherwise make this test contact the
+            # configured provider with the developer's real credential.
+            env["ANTHROPIC_API_KEY"] = ""
             with (
                 patch.dict(os.environ, env),
                 redirect_stderr(io.StringIO()),

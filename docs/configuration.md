@@ -1,11 +1,24 @@
 # Configuration reference
 
-Applies to MinimalCode 1.11.2.
+Applies to MinimalCode 1.11.3.
 
 The default configuration root is `~/.MinimalCode`. Override it with `MINIMALCODE_HOME` or `--home`.
 
 Built-in defaults are data, not Python literals: they live in
 `minimalcode/defaults.json` from the installed package.
+
+## Contents
+
+- [Top-level settings](#top-level-settings) · [Session](#session) · [Shell](#shell) · [Tools](#tools) · [Sandbox](#sandbox) · [Subagents](#subagents) · [Context](#context) · [Output](#output) · [Reminder](#reminder)
+- [Provider fields](#provider-fields) — [Custom endpoints](#custom-endpoints) · [Which provider supplies the DeepSeek feature set](#which-provider-supplies-the-deepseek-feature-set)
+- [Built-in provider presets](#built-in-provider-presets) · [Claude Code environment](#claude-code-environment)
+- [Web tools](#web-tools) · [Vision](#vision) · [Media tools](#media-tools)
+- [Clawd on Desk](#clawd-on-desk) · [MCP](#mcp) — [Shared block](#shared-block) · [Server fields](#server-fields) · [Transports](#transports) · [Tool names and policy](#tool-names-and-policy) · [Environment and workspace](#environment-and-workspace)
+- [See also](#see-also)
+
+Every top-level key has its own section below; `defaults.json` is the authority for
+a value the tables mark as a default, so `minimalcode config show` is the fastest
+way to see what a given installation actually resolved.
 
 ## Top-level settings
 
@@ -366,7 +379,7 @@ neither: the next user turn does not need them, and some servers reject a stale
 
 | Key | Required | Meaning |
 |---|---|---|
-| `protocol` | yes | `"openai_chat"`, `"openai_responses"`, `"anthropic_messages"`, or `"deepseek_web"` |
+| `protocol` | no | `"openai_chat"` (the default when the key is absent), `"openai_responses"`, `"anthropic_messages"`, or `"deepseek_web"` |
 | `base_url` | yes | Base URL up to `/v1`, or the complete protocol endpoint |
 | `model` | no | Provider-specific default model; overrides the top-level model for this provider |
 | `api_key_env` | no | Environment variable containing the API key |
@@ -592,6 +605,10 @@ useful behind a WAF that inspects it, and is optional.
 | `cookie_env` | Environment variable holding an optional Cookie header, default `DEEPSEEK_WEB_COOKIE` |
 | `cookie` | Inline cookie value, for a settings file that should be self-contained |
 | `model_type` | Web UI mode to request, default `"default"`; `-m` / `/model provider/<mode>` overrides it |
+| `web_search` | Ask the web app to search before answering, default `false`; the search happens on DeepSeek's side, not through `web_tools` |
+| `pow_wasm_path` | Override the bundled proof-of-work wasm binary (`sha3_wasm_bg.wasm`) with a local file |
+| `tool_parse_retries` | How often a turn is re-asked when the text tool block cannot be parsed, default `1`; `0` ends the turn with the parse error |
+
 Every completion is gated by an `x-ds-pow-response` proof-of-work ticket, solved
 locally by running DeepSeek's own wasm through wasmtime; the binary ships in the
 wheel and is cached under `~/.minimalcode/cache` when it has to be fetched, and a
@@ -599,10 +616,6 @@ fetched copy must match the bundled SHA-256. The ticket is built from the
 `create_pow_challenge` answer, with the prefix
 `<salt>_<expire_at>_` and the module's status flag read as "non-zero means
 solved". The endpoint has no function calling, so tools travel as text and both
-the requested JSON block and DeepSeek's native DSML markup are parsed. Each turn
-creates a fresh chat session — the id lives at `biz_data.id` — and flattens the
-whole history into one prompt, so the client stays stateless and cannot
-desynchronise from the server.
 the requested JSON block and DeepSeek's native DSML markup are parsed. Each turn
 creates a fresh chat session — the id lives at `biz_data.id` — and flattens the
 whole history into one prompt, so the client stays stateless and cannot
@@ -959,9 +972,11 @@ provider credentials.
 
 ## See also
 
-
+- [../README.md](../README.md): the user-facing introduction, CLI reference, and
+  preset table.
 - [architecture.md](architecture.md): request flow, package layout, and which
   module implements each setting.
 - [compatibility.md](compatibility.md): 0.6 → 0.7 import and patch-target
   migration for code that embeds MinimalCode.
+- [../CHANGELOG.md](../CHANGELOG.md): the release that introduced a key.
 

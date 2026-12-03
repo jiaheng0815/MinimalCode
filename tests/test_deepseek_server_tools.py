@@ -67,6 +67,66 @@ def _config(**overrides: Any) -> dict[str, Any]:
     return config
 
 
+class MalformedContainerTests(unittest.TestCase):
+    def test_chat_server_tool_containers_are_ignored(self) -> None:
+        from minimalcode.provider.server_tools import chat_blocks
+
+        for steps in (7, {"calls": 7}):
+            with self.subTest(steps=steps):
+                self.assertEqual(chat_blocks({"server_tool_calls": steps}), [])
+        for calls in (7, {"call": {"type": "deepseek_web_search"}}):
+            with self.subTest(calls=calls):
+                self.assertEqual(
+                    chat_blocks({"server_tool_calls": [{"calls": calls}]}), []
+                )
+
+    def test_citation_containers_are_ignored(self) -> None:
+        from minimalcode.provider.server_tools import (
+            anthropic_citations,
+            responses_citations,
+        )
+
+        for raw in (7, {"url": "https://example.com"}):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    anthropic_citations([{"type": "text", "citations": raw}]), []
+                )
+                self.assertEqual(
+                    responses_citations([{"content": [{"annotations": raw}]}]),
+                    [],
+                )
+        self.assertEqual(responses_citations(7), [])
+        self.assertEqual(responses_citations({"annotations": 7}), [])
+
+    def test_chat_replay_ignores_a_non_object_page(self) -> None:
+        from minimalcode.provider.server_tools import chat_replay
+
+        for page in (7, "not a page", []):
+            with self.subTest(page=page):
+                replayed = chat_replay(
+                    [
+                        {
+                            "id": "rl1",
+                            "kind": "read_link",
+                            "page": page,
+                            "signature": "sig-1",
+                        }
+                    ]
+                )
+                call = replayed[0]["calls"][0]
+                self.assertEqual(call["action"]["url"], "")
+                self.assertEqual(call["page"], {})
+
+    def test_malformed_source_containers_do_not_abort_activity(self) -> None:
+        from minimalcode.provider.server_tools import activity
+
+        for sources in (7, {"url": "https://example.com"}):
+            with self.subTest(sources=sources):
+                self.assertEqual(
+                    activity({"kind": "search", "sources": sources}), "search"
+                )
+
+
 class CapabilityTests(unittest.TestCase):
     def test_the_deepseek_web_app_gets_none_of_it(self) -> None:
         config = _config(protocol="deepseek_web", base_url="https://chat.deepseek.com")
@@ -419,6 +479,114 @@ class AnthropicServerToolTests(unittest.TestCase):
             converted[0]["content"][0]["input"],
             {"action": "read_link", "url": "https://example.com/a"},
         )
+
+    def test_raw_blocks_do_not_hide_a_replayed_read_link(self) -> None:
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            raise AssertionError("no request expected")
+
+        provider = self._provider(handler)
+        _, converted = provider._anthropic_messages(
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "provider_content": [
+                        {"type": "text", "text": "answer"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "read",
+                            "input": {"path": "README.md"},
+                        },
+                    ],
+                    "tool_calls": [
+                        {
+                            "id": "toolu_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": '{"path":"README.md"}',
+                            },
+                        }
+                    ],
+                    "server_tools": [
+                        {
+                            "id": "rl1",
+                            "kind": "read_link",
+                            "action": {
+                                "type": "read_link",
+                                "url": "https://example.com/a",
+                            },
+                            "page": {
+                                "url": "https://example.com/a",
+                                "title": "A",
+                            },
+                            "signature": "sig-1",
+                        }
+                    ],
+                }
+            ]
+        )
+
+        blocks = converted[0]["content"]
+        self.assertEqual(
+            [block["type"] for block in blocks],
+            [
+                "server_tool_use",
+                "web_fetch_tool_result",
+                "text",
+                "tool_use",
+            ],
+        )
+        self.assertEqual(blocks[1]["signature"], "sig-1")
+
+    def test_malformed_replay_metadata_does_not_break_the_request(self) -> None:
+        from minimalcode.provider.server_tools import (
+            anthropic_replay,
+            responses_replay,
+        )
+
+        blocks = [
+            {
+                "id": "rl1",
+                "kind": "read_link",
+                "action": [],
+                "page": "not a page",
+                "signature": "sig-1",
+            }
+        ]
+
+        anthropic = anthropic_replay(blocks)
+        responses = responses_replay(blocks)
+
+        self.assertEqual(anthropic[0]["input"]["url"], "")
+        self.assertEqual(responses[0]["action"]["url"], "")
+
+    def test_malformed_server_tool_fields_do_not_abort_display(self) -> None:
+        from minimalcode.provider.server_tools import activity, anthropic_blocks
+
+        blocks = anthropic_blocks(
+            [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "search",
+                    "input": {"queries": ["kept"]},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [{"type": 7}],
+                },
+            ]
+        )
+
+        self.assertEqual(blocks[0]["status"], "completed")
+        malformed = {
+            "kind": "search",
+            "action": {"queries": [None, {"nested": True}, "kept"]},
+        }
+        self.assertEqual(activity(malformed), "search: kept")
 
 
 class ResponsesServerToolTests(unittest.TestCase):

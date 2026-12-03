@@ -112,7 +112,8 @@ def _pump(stream: IO[bytes], capture: _Capture) -> None:
 def _join_readers(threads: list[threading.Thread], timeout: float) -> None:
     """Wait briefly for pipe readers without blocking process cleanup."""
     for thread in threads:
-        thread.join(timeout=timeout)
+        if thread.ident is not None:
+            thread.join(timeout=timeout)
 
 
 def _finish_capture(capture: _Capture, limit: int) -> tuple[str, bool]:

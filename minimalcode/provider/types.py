@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..errors import ProviderError
+
 
 @dataclass(slots=True)
 class ToolCall:
@@ -13,6 +15,20 @@ class ToolCall:
     id: str
     name: str
     arguments: str
+
+
+def _validate_tool_call_ids(tool_calls: list[ToolCall]) -> None:
+    """Reject unusable or ambiguous IDs before a reply reaches the tool loop."""
+    seen: set[str] = set()
+    for call in tool_calls:
+        identifier = call.id
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ProviderError("provider returned a tool call with an empty id")
+        if identifier in seen:
+            raise ProviderError(
+                f"provider returned duplicate tool-call id {identifier!r}"
+            )
+        seen.add(identifier)
 
 
 @dataclass(slots=True)

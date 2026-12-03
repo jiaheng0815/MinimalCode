@@ -107,7 +107,11 @@ class MCPClient:
         self.config = config
         self.name = config.name
         self.workspace = workspace
-        self.cwd = cwd or workspace
+        # The manager resolves the default to the workspace. A missing cwd for
+        # an explicitly configured server means resolution was rejected.
+        self.cwd = (
+            cwd if cwd is not None else (workspace if config.cwd is None else None)
+        )
         self.max_output_chars = max_output_chars
         self.tools: list[MCPTool] = []
         self.state = "new"
@@ -130,6 +134,8 @@ class MCPClient:
         failed server never leaves a child process behind.
         """
         try:
+            if self.cwd is None:
+                raise protocol.MCPError("server cwd was rejected")
             self._transport = create_transport(
                 transport=self.config.transport,
                 command=self.config.command,
@@ -280,7 +286,6 @@ class MCPClient:
         server_info = result.get("serverInfo")
         if isinstance(server_info, dict):
             self.server_info = dict(server_info)
-        self._notify("notifications/initialized")
         self._notify("notifications/initialized")
 
     def _request(

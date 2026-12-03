@@ -10,16 +10,27 @@ shadow a built-in one.
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from ..errors import ToolError
 from .client import MCPClient, MCPServerConfig, MCPTool
-from .protocol import TOOL_PREFIX, MCPError, MCPTimeout
+from .protocol import (
+    MAX_TOOL_NAME,
+    TOOL_PREFIX,
+    MCPError,
+    MCPTimeout,
+    sanitize_tool_name,
+)
 
 _START_PARALLEL = 4
+_PROVIDER_TOOL_NAME = re.compile(rf"[A-Za-z0-9_-]{{1,{MAX_TOOL_NAME}}}")
+_NAME_SPECIAL = re.compile(r"[^A-Za-z0-9_]+")
 
 
 class MCPManager:
@@ -33,7 +44,7 @@ class MCPManager:
         max_output_chars: int = 60_000,
         max_tools: int = 200,
         enabled: bool = True,
-        cwd_resolver: Callable[[MCPServerConfig], Path] | None = None,
+        cwd_resolver: Callable[[MCPServerConfig], Path | None] | None = None,
     ) -> None:
         self.workspace = workspace
         self.enabled = enabled
@@ -131,14 +142,14 @@ class MCPManager:
             client.error = str(client.error or f"{type(exc).__name__}: {exc}")
             client.state = "error"
 
-    def _client_cwd(self, config: MCPServerConfig) -> Path:
+    def _client_cwd(self, config: MCPServerConfig) -> Path | None:
         if self._cwd_resolver is None:
             return self.workspace
         try:
             return self._cwd_resolver(config)
         except Exception as exc:  # noqa: BLE001 - reported through the summary
             self._notes.append(f"{config.name}: cwd rejected: {exc}")
-            return self.workspace
+            return None
 
     def close(self) -> None:
         with self._lock:
@@ -152,8 +163,22 @@ class MCPManager:
     # -- tools -------------------------------------------------------------
 
     @property
+    def server_names(self) -> frozenset[str]:
+        """Configured server names, including servers that failed to start."""
+        return frozenset(config.name for config in self._configs)
+
+    @property
     def tool_names(self) -> frozenset[str]:
         return frozenset(self._tools)
+
+    def tool_names_for_server(self, server: str) -> frozenset[str]:
+        """Return current tool names owned by one configured server."""
+        with self._lock:
+            return frozenset(
+                name
+                for name, (client, _) in self._tools.items()
+                if client.name == server
+            )
 
     def schemas(self) -> list[dict[str, Any]]:
         """Return provider declarations, capped by ``mcp.max_tools``."""
@@ -198,15 +223,15 @@ class MCPManager:
         """Re-list ready servers and retry failed ones; return new tool names."""
         added: list[str] = []
         with self._lock:
+            before = set(self._tools)
             clients = list(self._clients)
             for client in clients:
-                before = {tool.full_name for tool in client.tools}
                 if client.state == "ready":
                     self._refresh_client(client)
                 elif client.state == "error":
                     self._retry_start(client)
-                added.extend(sorted({tool.full_name for tool in client.tools} - before))
             self._reindex()
+            added = sorted(set(self._tools) - before)
         return added
 
     @staticmethod
@@ -243,10 +268,48 @@ class MCPManager:
     def _reindex(self) -> None:
         index: dict[str, tuple[MCPClient, MCPTool]] = {}
         for client in self._clients:
+            occurrences: dict[str, int] = {}
+            renamed: list[MCPTool] = []
             for tool in client.tools:
-                if tool.full_name.startswith(TOOL_PREFIX):
-                    index.setdefault(tool.full_name, (client, tool))
+                base = sanitize_tool_name(_server_slug(client.name), tool.tool_name)
+                occurrence = occurrences.get(base, 0)
+                occurrences[base] = occurrence + 1
+                identity = f"{client.name}\0{tool.tool_name}\0{occurrence}"
+                full_name = base
+                attempt = 0
+                while (
+                    _PROVIDER_TOOL_NAME.fullmatch(full_name) is None
+                    or full_name in index
+                ):
+                    full_name = _hashed_tool_name(base, identity, attempt)
+                    attempt += 1
+                if full_name != tool.full_name:
+                    function = dict(tool.schema.get("function", {}))
+                    function["name"] = full_name
+                    tool = replace(
+                        tool,
+                        full_name=full_name,
+                        schema={**tool.schema, "function": function},
+                    )
+                renamed.append(tool)
+                index[full_name] = (client, tool)
+            # Calls look up the provider-facing name on the owning client, so
+            # its list and index must be renamed together.
+            client.tools = renamed
+            client._tool_index = {tool.full_name: tool for tool in renamed}
         self._tools = index
+
+
+def _server_slug(name: str) -> str:
+    """Canonicalize server names before they become provider identifiers."""
+    return _NAME_SPECIAL.sub("_", name).strip("_") or "server"
+
+
+def _hashed_tool_name(base: str, identity: str, attempt: int) -> str:
+    digest = hashlib.sha1(f"{identity}\0{attempt}".encode()).hexdigest()[:8]
+    suffix = f"_{digest}" if attempt == 0 else f"_{digest}_{attempt}"
+    cleaned = _NAME_SPECIAL.sub("_", base).strip("_") or "tool"
+    return cleaned[: MAX_TOOL_NAME - len(suffix)].rstrip("_") + suffix
 
 
 def mcp_tool_server(name: str) -> str | None:

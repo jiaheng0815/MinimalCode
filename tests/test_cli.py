@@ -1536,6 +1536,7 @@ class WebModeTests(unittest.TestCase):
         settings, workspace, kwargs = calls[0]
         self.assertEqual(workspace, Path.cwd().resolve())
         self.assertEqual(kwargs["model"], "some-model")
+        self.assertIsNone(kwargs["thinking"])
         self.assertEqual(kwargs["host"], "127.0.0.1")
         self.assertEqual(kwargs["port"], 8090)
         self.assertFalse(kwargs["read_only"])
@@ -1546,6 +1547,20 @@ class WebModeTests(unittest.TestCase):
         # ``runneradmin``. Compare against the same canonical spelling instead of
         # the path the test happened to build.
         self.assertEqual(settings.source, self.home.resolve() / "settings.json")
+
+    def test_web_mode_forwards_the_thinking_override(self) -> None:
+        calls: list[tuple] = []
+
+        def fake_serve(settings, workspace, **kwargs):
+            calls.append((settings, workspace, kwargs))
+            return 0
+
+        with patch("minimalcode.webui.serve", fake_serve):
+            code = self._run(["--web", "--thinking", "high"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2]["thinking"], "high")
 
     def test_web_mode_rejects_a_prompt_or_a_session(self) -> None:
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

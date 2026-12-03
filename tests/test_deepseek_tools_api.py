@@ -8,12 +8,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx2
 
 from minimalcode.config import load_settings
 from minimalcode.errors import ToolError
-from minimalcode.media import ProviderMediaClient
+from minimalcode.media import ProviderMediaClient, _clip
 from minimalcode.provider import OpenAICompatibleProvider
 from minimalcode.reminder import build_reminder, supports_reminder, weekday_name
 from minimalcode.session import SessionStore
@@ -56,6 +57,20 @@ def _media_config(**overrides: Any) -> dict[str, Any]:
 
 
 class MediaClientTests(unittest.TestCase):
+    @staticmethod
+    def _scripted_client(response: Any, **overrides: Any):
+        media = ProviderMediaClient(
+            "deepseek",
+            _media_config(**overrides),
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(200)),
+        )
+        media._client.close()
+        client = mock.Mock()
+        client.build_request.return_value = object()
+        client.send.return_value = response
+        media._client = client
+        return media, client
+
     def test_ocr_posts_multipart_and_returns_pages(self) -> None:
         seen: list[httpx2.Request] = []
 
@@ -152,6 +167,146 @@ class MediaClientTests(unittest.TestCase):
         # The second attach must not pay for a second parse.
         self.assertEqual(calls, ["/files"])
 
+    def test_document_upload_cache_separates_purposes(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            if b"rich_layout_recognition" in request.content:
+                purpose = "rich_layout_recognition"
+            else:
+                purpose = "text_recognition"
+            calls.append(purpose)
+            return httpx2.Response(200, json={"id": f"file-{purpose}"})
+
+        client = ProviderMediaClient(
+            "deepseek", _media_config(), transport=httpx2.MockTransport(handler)
+        )
+        try:
+            first = client.upload("report.pdf", b"%PDF")
+            cached = client.upload("report.pdf", b"%PDF")
+            rich = client.upload(
+                "report.pdf", b"%PDF", purpose="rich_layout_recognition"
+            )
+        finally:
+            client.close()
+        self.assertFalse(first["cached"])
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["file_id"], first["file_id"])
+        self.assertFalse(rich["cached"])
+        self.assertNotEqual(rich["file_id"], first["file_id"])
+        self.assertEqual(calls, ["text_recognition", "rich_layout_recognition"])
+
+    def test_clip_and_ocr_limits_include_the_marker_exactly(self) -> None:
+        marker = "\n<content truncated>"
+        clipped = _clip("abcdefghijklmnopqrstuvwxyz", len(marker) + 3)
+        self.assertEqual(len(clipped), len(marker) + 3)
+        self.assertEqual(clipped, "abc" + marker)
+        self.assertEqual(_clip("abcdefgh", 5), marker[:5])
+
+        pages = [
+            {"index": index, "text": chr(97 + index) * 100, "finish_reason": "stop"}
+            for index in range(3)
+        ]
+        client = ProviderMediaClient(
+            "deepseek",
+            _media_config(max_pages=2, max_chars=len(marker) + 3),
+            transport=httpx2.MockTransport(
+                lambda request: httpx2.Response(200, json={"pages": pages})
+            ),
+        )
+        try:
+            result = client.ocr("scan.pdf", b"%PDF")
+        finally:
+            client.close()
+        self.assertEqual(result["page_count"], 2)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(result["text"]), len(marker) + 3)
+        self.assertTrue(
+            all(len(page["text"]) <= len(marker) + 3 for page in result["pages"])
+        )
+
+    def test_ocr_marks_pages_dropped_by_max_pages(self) -> None:
+        pages = [
+            {"index": index, "text": text, "finish_reason": "stop"}
+            for index, text in enumerate(("one", "two", "three"))
+        ]
+        client = ProviderMediaClient(
+            "deepseek",
+            _media_config(max_pages=2, max_chars=100),
+            transport=httpx2.MockTransport(
+                lambda request: httpx2.Response(200, json={"pages": pages})
+            ),
+        )
+        try:
+            result = client.ocr("scan.pdf", b"%PDF")
+        finally:
+            client.close()
+        self.assertEqual(result["page_count"], 2)
+        self.assertEqual(result["text"], "one\n\ntwo")
+        self.assertTrue(result["truncated"])
+
+    def test_audio_response_cap_fails_before_buffering_and_closes(self) -> None:
+        response = mock.Mock(status_code=200, headers={})
+        response.iter_bytes.side_effect = lambda chunk_size: iter([b"12345678", b"9"])
+        client, http = self._scripted_client(response, max_upload_bytes=8)
+        try:
+            with self.assertRaisesRegex(ToolError, "8-byte body limit"):
+                client.speech("hello")
+        finally:
+            client.close()
+        self.assertEqual(http.send.call_count, 1)
+        self.assertTrue(http.send.call_args.kwargs["stream"])
+        response.iter_bytes.assert_called_once_with(chunk_size=64 * 1024)
+        response.close.assert_called_once_with()
+
+    def test_json_response_cap_fails_before_buffering_and_closes(self) -> None:
+        response = mock.Mock(status_code=200, headers={})
+        response.iter_bytes.side_effect = lambda chunk_size: iter([b"1234", b"5"])
+        client, http = self._scripted_client(response)
+        try:
+            with (
+                mock.patch("minimalcode.media._MAX_JSON_RESPONSE_BYTES", 4),
+                self.assertRaisesRegex(ToolError, "4-byte body limit"),
+            ):
+                client.ocr("scan.pdf", b"%PDF")
+        finally:
+            client.close()
+        self.assertEqual(http.send.call_count, 1)
+        response.close.assert_called_once_with()
+
+    def test_media_body_keeps_one_absolute_deadline(self) -> None:
+        clock = [0.0]
+
+        def chunks(chunk_size: int):
+            self.assertEqual(chunk_size, 64 * 1024)
+            yield b"{"
+            clock[0] = 11.0
+            yield b"}"
+
+        response = mock.Mock(status_code=200, headers={})
+        response.iter_bytes.side_effect = chunks
+        client, http = self._scripted_client(response, timeout_seconds=10)
+
+        def send(request, *, stream: bool):
+            clock[0] = 6.0
+            return response
+
+        http.send.side_effect = send
+        try:
+            with (
+                mock.patch(
+                    "minimalcode.media.time.monotonic",
+                    side_effect=lambda: clock[0],
+                ),
+                self.assertRaisesRegex(ToolError, "absolute deadline"),
+            ):
+                client.ocr("scan.pdf", b"%PDF")
+        finally:
+            client.close()
+        self.assertEqual(http.send.call_count, 1)
+        self.assertEqual(http.build_request.call_args.kwargs["timeout"].read, 10.0)
+        response.close.assert_called_once_with()
+
     def test_limits_and_redirects_are_rejected(self) -> None:
         def redirect(request: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(307, headers={"Location": "https://evil.test"})
@@ -175,6 +330,22 @@ class MediaClientTests(unittest.TestCase):
         self.assertFalse(client.ocr_enabled)
         with self.assertRaisesRegex(ToolError, "not enabled"):
             client.ocr("a.pdf", b"%PDF")
+
+    def test_request_serialization_failures_are_tool_errors(self) -> None:
+        for error in (
+            RecursionError("payload too deep"),
+            TypeError("not JSON serializable"),
+            ValueError("circular reference"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                media, client = self._scripted_client(mock.Mock())
+                client.build_request.side_effect = error
+                try:
+                    with self.assertRaisesRegex(ToolError, "serialization failed"):
+                        media.ocr("scan.pdf", b"%PDF-1.4")
+                finally:
+                    media.close()
+                client.send.assert_not_called()
 
 
 class MediaToolTests(unittest.TestCase):

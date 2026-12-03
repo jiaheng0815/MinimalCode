@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx2
 
 from minimalcode.config import EFFORT_LEVELS
 from minimalcode.provider import OpenAICompatibleProvider, ProviderError
+from minimalcode.provider.common import iter_sse_data
 
 
 class ProviderTests(unittest.TestCase):
@@ -73,6 +74,103 @@ class ProviderTests(unittest.TestCase):
 
         message = ProviderReply(content="").as_message()
         self.assertEqual(message["content"], "")
+
+    def test_deeply_nested_response_json_is_a_provider_error(self) -> None:
+        nested = "[" * 2_000 + "0" + "]" * 2_000
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                content=nested.encode(),
+            )
+
+        provider = OpenAICompatibleProvider(
+            name="deep",
+            config={"base_url": "https://provider.test/v1", "stream": False},
+            model="model-a",
+            thinking="none",
+            transport=httpx2.MockTransport(handler),
+        )
+        try:
+            with self.assertRaises(ProviderError):
+                provider.stream_chat([{"role": "user", "content": "hello"}])
+        finally:
+            provider.close()
+
+    def test_malformed_attachments_are_ignored_not_iterated(self) -> None:
+        provider = OpenAICompatibleProvider(
+            name="attachments",
+            config={"base_url": "https://provider.test/v1"},
+            model="model-a",
+            thinking="none",
+            transport=httpx2.MockTransport(
+                lambda request: httpx2.Response(200, json={})
+            ),
+        )
+        try:
+            converted = provider._document_messages(
+                [
+                    {
+                        "role": "user",
+                        "content": "hello",
+                        "attachments": 7,
+                    }
+                ]
+            )
+        finally:
+            provider.close()
+
+        self.assertEqual(
+            converted[0]["content"],
+            [{"type": "text", "text": "hello"}],
+        )
+
+    def test_deeply_nested_tool_result_json_is_not_an_error(self) -> None:
+        provider = OpenAICompatibleProvider(
+            name="anthropic",
+            config={
+                "base_url": "https://provider.test",
+                "protocol": "anthropic_messages",
+            },
+            model="model-a",
+            thinking="none",
+            transport=httpx2.MockTransport(
+                lambda request: httpx2.Response(200, json={})
+            ),
+        )
+        nested = "[" * 2_000 + "0" + "]" * 2_000
+        try:
+            _, converted = provider._anthropic_messages(
+                [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read",
+                                    "arguments": '{"path":"README.md"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "name": "read",
+                        "content": nested,
+                    },
+                ]
+            )
+        finally:
+            provider.close()
+
+        result = converted[1]["content"][0]
+        self.assertEqual(result["type"], "tool_result")
+        self.assertNotIn("is_error", result)
 
     def test_stream_tool_calls_and_usage(self) -> None:
         seen_request: dict[str, object] = {}
@@ -1362,6 +1460,33 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(reply.content, "kept")
         self.assertEqual(reply.finish_reason, "stop")
 
+    def test_responses_malformed_output_container_is_ignored(self) -> None:
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                json={"status": "completed", "output": 7},
+            )
+
+        provider = OpenAICompatibleProvider(
+            name="responses",
+            config={
+                "base_url": "https://provider.test/v1",
+                "protocol": "openai_responses",
+                "stream": False,
+            },
+            model="model-r",
+            thinking="high",
+            transport=httpx2.MockTransport(handler),
+        )
+        try:
+            reply = provider.stream_chat([{"role": "user", "content": "hello"}])
+        finally:
+            provider.close()
+
+        self.assertEqual(reply.content, "")
+        self.assertEqual(reply.tool_calls, [])
+        self.assertEqual(reply.finish_reason, "stop")
+
     def test_invalid_base_url_is_rejected(self) -> None:
         with self.assertRaisesRegex(ProviderError, "base_url"):
             OpenAICompatibleProvider(
@@ -1980,6 +2105,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(thinking, ["checking ", "context"])
         self.assertEqual(deltas, ["answer"])
         self.assertEqual(reply.content, "answer")
+        self.assertEqual(reply.reasoning, "checking context")
 
     def test_responses_reasoning_item_is_reported_without_deltas(self) -> None:
         def handler(request: httpx2.Request) -> httpx2.Response:
@@ -2022,6 +2148,50 @@ class ProviderTests(unittest.TestCase):
 
         self.assertEqual(thinking, ["weighing"])
         self.assertEqual(reply.content, "answer")
+        self.assertEqual(reply.reasoning, "weighing")
+
+    def test_responses_tool_step_keeps_reasoning_in_the_message(self) -> None:
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "summary": [
+                                {"type": "summary_text", "text": "inspect first"}
+                            ],
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "read",
+                            "arguments": '{"path":"README.md"}',
+                        },
+                    ],
+                },
+            )
+
+        provider = OpenAICompatibleProvider(
+            name="responses",
+            config={
+                "base_url": "https://provider.test/v1",
+                "protocol": "openai_responses",
+                "stream": False,
+            },
+            model="model-r",
+            thinking="high",
+            transport=httpx2.MockTransport(handler),
+        )
+        self.addCleanup(provider.close)
+        reply = provider.stream_chat([{"role": "user", "content": "hello"}])
+
+        self.assertEqual(reply.reasoning, "inspect first")
+        self.assertEqual(
+            reply.as_message()["reasoning_content"],
+            "inspect first",
+        )
 
     def test_read_errors_are_not_retried(self) -> None:
         attempts = 0
@@ -2044,6 +2214,322 @@ class ProviderTests(unittest.TestCase):
         finally:
             provider.close()
         self.assertEqual(attempts, 1)
+
+
+class ResponseBoundaryTests(unittest.TestCase):
+    @staticmethod
+    def _provider(client: Mock) -> OpenAICompatibleProvider:
+        provider = OpenAICompatibleProvider(
+            name="boundary",
+            config={
+                "base_url": "https://provider.test/v1",
+                "stream": False,
+                "timeout_seconds": 10,
+            },
+            model="model-a",
+            thinking="none",
+            transport=httpx2.MockTransport(lambda request: httpx2.Response(200)),
+        )
+        provider._client.close()
+        provider._client = client
+        return provider
+
+    def test_headers_cannot_renew_the_total_body_deadline(self) -> None:
+        class Clock:
+            now = 0.0
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+
+        clock = Clock()
+
+        def chunks(chunk_size: int):
+            self.assertEqual(chunk_size, 64 * 1024)
+            yield b"{"
+            clock.now = 11.0
+            yield b"}"
+
+        response = Mock(status_code=200, headers={"content-type": "application/json"})
+        response.iter_bytes.side_effect = chunks
+        client = Mock()
+        client.build_request.return_value = object()
+
+        def send(request, *, stream: bool):
+            self.assertTrue(stream)
+            clock.now = 6.0
+            return response
+
+        client.send.side_effect = send
+        provider = self._provider(client)
+        try:
+            with (
+                patch("minimalcode.provider.transport.time", clock),
+                self.assertRaisesRegex(ProviderError, "timeout_seconds"),
+            ):
+                provider.stream_chat([{"role": "user", "content": "hi"}])
+        finally:
+            provider.close()
+        self.assertEqual(provider._stream_deadline, 10.0)
+        self.assertEqual(client.send.call_count, 1)
+        response.close.assert_called_once_with()
+
+    def test_non_streaming_body_is_capped_and_closed(self) -> None:
+        response = Mock(status_code=200, headers={"content-type": "application/json"})
+        response.iter_bytes.side_effect = lambda chunk_size: iter([b"1234", b"5"])
+        client = Mock()
+        client.build_request.return_value = object()
+        client.send.return_value = response
+        provider = self._provider(client)
+        try:
+            with (
+                patch("minimalcode.provider.transport._MAX_RESPONSE_BYTES", 4),
+                self.assertRaisesRegex(ProviderError, "4-byte body limit"),
+            ):
+                provider.stream_chat([{"role": "user", "content": "hi"}])
+        finally:
+            provider.close()
+        self.assertEqual(client.send.call_count, 1)
+        response.close.assert_called_once_with()
+
+    def test_http_error_body_uses_the_small_cap(self) -> None:
+        response = Mock(status_code=500, headers={})
+        response.iter_bytes.side_effect = lambda chunk_size: iter([b"1234", b"5"])
+        client = Mock()
+        client.build_request.return_value = object()
+        client.send.return_value = response
+        provider = self._provider(client)
+        try:
+            with (
+                patch("minimalcode.provider.transport._MAX_ERROR_RESPONSE_BYTES", 4),
+                self.assertRaisesRegex(ProviderError, "4-byte body limit") as context,
+            ):
+                provider.stream_chat([{"role": "user", "content": "hi"}])
+        finally:
+            provider.close()
+        self.assertEqual(context.exception.status_code, 500)
+        self.assertEqual(client.send.call_count, 1)
+        response.close.assert_called_once_with()
+
+    def test_body_protocol_error_is_not_retried(self) -> None:
+        response = Mock(status_code=200, headers={"content-type": "application/json"})
+
+        def chunks(chunk_size: int):
+            yield b"{"
+            raise httpx2.RemoteProtocolError("connection dropped mid-body")
+
+        response.iter_bytes.side_effect = chunks
+        client = Mock()
+        client.build_request.return_value = object()
+        client.send.return_value = response
+        provider = self._provider(client)
+        try:
+            with self.assertRaisesRegex(ProviderError, "response read failed"):
+                provider.stream_chat([{"role": "user", "content": "hi"}])
+        finally:
+            provider.close()
+        self.assertEqual(client.send.call_count, 1)
+        response.close.assert_called_once_with()
+
+    def test_request_serialization_failures_are_provider_errors(self) -> None:
+        for error in (
+            RecursionError("payload too deep"),
+            TypeError("not JSON serializable"),
+            ValueError("circular reference"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                client = Mock()
+                client.build_request.side_effect = error
+                provider = self._provider(client)
+                try:
+                    with self.assertRaisesRegex(ProviderError, "serialization failed"):
+                        provider.stream_chat([{"role": "user", "content": "hi"}])
+                finally:
+                    provider.close()
+                client.send.assert_not_called()
+
+
+class SSEBoundaryTests(unittest.TestCase):
+    def test_multiline_data_and_no_blank_line_framing_stay_correct(self) -> None:
+        first = '{"text":"braces } { and quote \\" stay",\n"items":[1,2]}'
+        second = '{"ok":true}'
+        lines = [f"data: {part}" for part in first.split("\n")]
+        lines.append(f"data: {second}")
+        loads = Mock(wraps=json.loads)
+        with patch("minimalcode.provider.common.json.loads", loads):
+            events = list(iter_sse_data(lines))
+        self.assertEqual(events, [first, second])
+        self.assertEqual(loads.call_count, 1)
+
+    def test_blank_line_terminates_a_multiline_event(self) -> None:
+        event = '{\n"items":[1,2],\n"text":"ok"\n}'
+        lines = [f"data: {part}" for part in event.split("\n")]
+        lines.extend(["", 'data: {"done":true}', ""])
+        self.assertEqual(list(iter_sse_data(lines)), [event, '{"done":true}'])
+
+    def test_oversized_sse_event_is_rejected(self) -> None:
+        with (
+            patch("minimalcode.provider.common._MAX_SSE_EVENT_BYTES", 32),
+            self.assertRaisesRegex(ProviderError, "SSE event.*32-byte"),
+        ):
+            list(iter_sse_data(["data: " + "x" * 33]))
+
+
+class ToolCallIdValidationTests(unittest.TestCase):
+    @staticmethod
+    def _chat_call(call_id: str | None, name: str) -> dict[str, object]:
+        call: dict[str, object] = {
+            "type": "function",
+            "function": {"name": name, "arguments": "{}"},
+        }
+        if call_id is not None:
+            call["id"] = call_id
+        return call
+
+    def _chat_reply(self, stream: bool, calls: list[dict[str, object]]):
+        if stream:
+            events = [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {**call, "index": index}
+                                    for index, call in enumerate(calls)
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+            body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+            body += "data: [DONE]\n\n"
+            response = httpx2.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=body,
+            )
+        else:
+            response = httpx2.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": "", "tool_calls": calls},
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            )
+        provider = OpenAICompatibleProvider(
+            name="chat-ids",
+            config={"base_url": "https://provider.test/v1", "stream": stream},
+            model="model-c",
+            thinking="none",
+            transport=httpx2.MockTransport(lambda request: response),
+        )
+        self.addCleanup(provider.close)
+        return provider.stream_chat([{"role": "user", "content": "go"}])
+
+    def test_chat_rejects_duplicate_whitespace_and_generated_collision_ids(
+        self,
+    ) -> None:
+        cases = {
+            "duplicate": [
+                self._chat_call("call_dup", "read"),
+                self._chat_call("call_dup", "write"),
+            ],
+            "whitespace": [self._chat_call(" \t", "read")],
+            "generated_collision": [
+                self._chat_call(None, "read"),
+                self._chat_call("call_0", "write"),
+            ],
+        }
+        for stream in (False, True):
+            for case, calls in cases.items():
+                with (
+                    self.subTest(stream=stream, case=case),
+                    self.assertRaisesRegex(ProviderError, "empty|duplicate"),
+                ):
+                    self._chat_reply(stream, calls)
+
+    @staticmethod
+    def _responses_call(call_id: str | None, name: str) -> dict[str, object]:
+        call: dict[str, object] = {
+            "type": "function_call",
+            "name": name,
+            "arguments": "{}",
+        }
+        if call_id is not None:
+            call["call_id"] = call_id
+        return call
+
+    def _responses_reply(self, mode: str, calls: list[dict[str, object]]) -> object:
+        if mode == "json":
+            response = httpx2.Response(
+                200,
+                json={"status": "completed", "output": calls},
+            )
+        else:
+            events: list[dict[str, object]] = []
+            for index, call in enumerate(calls):
+                events.append(
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": index,
+                        "item": call,
+                    }
+                )
+            events.append(
+                {
+                    "type": "response.completed",
+                    "response": {"status": "completed"},
+                }
+            )
+            body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+            response = httpx2.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=body,
+            )
+        provider = OpenAICompatibleProvider(
+            name="responses-ids",
+            config={
+                "base_url": "https://provider.test/v1",
+                "protocol": "openai_responses",
+                "stream": mode == "stream",
+            },
+            model="model-r",
+            thinking="none",
+            transport=httpx2.MockTransport(lambda request: response),
+        )
+        self.addCleanup(provider.close)
+        return provider.stream_chat([{"role": "user", "content": "go"}])
+
+    def test_responses_rejects_duplicate_whitespace_and_generated_collision_ids(
+        self,
+    ) -> None:
+        cases = {
+            "duplicate": [
+                self._responses_call("call_dup", "read"),
+                self._responses_call("call_dup", "write"),
+            ],
+            "whitespace": [self._responses_call(" \t", "read")],
+            "generated_collision": [
+                self._responses_call(None, "read"),
+                self._responses_call("call_0", "write"),
+            ],
+        }
+        for mode in ("json", "stream", "sse_fallback"):
+            for case, calls in cases.items():
+                with (
+                    self.subTest(mode=mode, case=case),
+                    self.assertRaisesRegex(ProviderError, "empty|duplicate"),
+                ):
+                    self._responses_reply(mode, calls)
 
 
 if __name__ == "__main__":
@@ -2276,6 +2762,26 @@ class ResponsesStreamAssemblyTests(unittest.TestCase):
             on_thinking=seen.append,
         )
 
+    def test_malformed_completed_output_is_ignored_in_both_stream_parsers(self) -> None:
+        events = [
+            {
+                "type": "response.completed",
+                "response": {"status": "completed", "output": 7},
+            },
+        ]
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                reply = self._chat(self._reply(stream, events), [])
+                self.assertEqual(reply.content, "")
+                self.assertEqual(reply.tool_calls, [])
+                self.assertEqual(reply.finish_reason, "stop")
+
+    def test_missing_terminal_response_is_incomplete(self) -> None:
+        events = [{"type": "response.output_text.delta", "delta": "partial answer"}]
+        reply = self._chat(self._reply(True, events), [])
+        self.assertEqual(reply.content, "partial answer")
+        self.assertEqual(reply.finish_reason, "incomplete")
+
     def test_late_item_id_does_not_duplicate_the_tool_call(self) -> None:
         # `output_item.added` usually has no `id`, so the deltas accumulate under
         # the `output_index`; a `done` item that arrives *with* an id opened a
@@ -2311,6 +2817,60 @@ class ResponsesStreamAssemblyTests(unittest.TestCase):
                     [("fc_1", "read", '{"path":"README.md"}')],
                 )
 
+    def test_partial_completed_output_keeps_each_streamed_call_once(self) -> None:
+        events = [
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_read",
+                    "type": "function_call",
+                    "call_id": "call_read",
+                    "name": "read",
+                    "arguments": "",
+                },
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_read",
+                "delta": '{"path":"a.py"}',
+            },
+            {
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {
+                    "id": "fc_write",
+                    "type": "function_call",
+                    "call_id": "call_write",
+                    "name": "write",
+                    "arguments": "",
+                },
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_write",
+                "delta": '{"path":"b.py","content":"new"}',
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type": "function_call", "name": "read"}],
+                },
+            },
+        ]
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                reply = self._chat(self._reply(stream, events), [])
+                self.assertEqual(
+                    [(call.id, call.name, call.arguments) for call in reply.tool_calls],
+                    [
+                        ("call_read", "read", '{"path":"a.py"}'),
+                        ("call_write", "write", '{"path":"b.py","content":"new"}'),
+                    ],
+                )
+                self.assertEqual(reply.finish_reason, "tool_calls")
+
     def test_reasoning_deltas_surface_in_both_parsers(self) -> None:
         events = [
             {"type": "response.reasoning_summary_text.delta", "delta": "why"},
@@ -2323,6 +2883,60 @@ class ResponsesStreamAssemblyTests(unittest.TestCase):
                 reply = self._chat(self._reply(stream, events), seen)
                 self.assertEqual(seen, ["why"])
                 self.assertEqual(reply.content, "ok")
+                self.assertEqual(reply.reasoning, "why")
+
+    def test_nonstreaming_sse_preserves_extended_reply_fields(self) -> None:
+        response = {
+            "status": "completed",
+            "title": "  Release   audit ",
+            "output": [
+                {
+                    "type": "web_search_call",
+                    "id": "ws_1",
+                    "status": "completed",
+                    "action": {
+                        "type": "search",
+                        "sources": [
+                            {
+                                "url": "https://example.test/source",
+                                "title": "Source",
+                                "snippet": "Evidence",
+                            }
+                        ],
+                    },
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "answer",
+                            "annotations": [
+                                {
+                                    "type": "url_citation",
+                                    "url": "https://example.test/source",
+                                    "title": "Source",
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+            "usage": {
+                "input_tokens": 4,
+                "output_tokens": 2,
+                "total_tokens": 6,
+            },
+        }
+        events = [
+            {"type": "response.completed", "response": response},
+        ]
+        reply = self._chat(self._reply(False, events), [])
+
+        self.assertEqual(reply.title, "Release audit")
+        self.assertEqual(reply.server_tools[0]["id"], "ws_1")
+        self.assertEqual(reply.citations[0]["url"], "https://example.test/source")
+        self.assertEqual(reply.usage["total_tokens"], 6)
 
 
 class EmptyFinishReasonTests(unittest.TestCase):

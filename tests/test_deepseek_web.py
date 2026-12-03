@@ -11,6 +11,7 @@ import ssl
 import time
 import types
 import unittest
+from unittest.mock import Mock, patch
 
 from minimalcode.errors import ProviderError
 from minimalcode.provider.deepseek_web import (
@@ -59,6 +60,38 @@ class StreamParsingTests(unittest.TestCase):
             {"p": "response/status", "o": "SET", "v": "FINISHED"},
         )
         self.assertEqual(collect(lines), ("你好", ""))
+
+    def test_terminal_markers_are_separate_from_display_text(self) -> None:
+        cases = [
+            (["data: [DONE]"], ("", "")),
+            (
+                frames({"p": "response/status", "o": "SET", "v": "FINISHED"}),
+                ("", ""),
+            ),
+            (frames({"p": "response/status", "v": "completed"}), ("", "")),
+            (frames({"p": "response", "v": {"status": "FINISHED"}}), ("", "")),
+            (
+                frames(
+                    {
+                        "v": {
+                            "response": {
+                                "status": "COMPLETED",
+                                "fragments": [{"type": "RESPONSE", "content": "答案"}],
+                            }
+                        }
+                    }
+                ),
+                ("答案", ""),
+            ),
+        ]
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertIn(("done", ""), list(iter_reply_chunks(lines)))
+                self.assertEqual(collect(lines), expected)
+
+    def test_nonterminal_status_does_not_signal_completion(self) -> None:
+        lines = frames({"p": "response/status", "v": "IN_PROGRESS"})
+        self.assertNotIn(("done", ""), list(iter_reply_chunks(lines)))
 
     def test_trailing_snapshot_delivers_unstreamed_answer(self) -> None:
         # Thinking mode streams THINK only; the RESPONSE text arrives once, in the
@@ -178,6 +211,76 @@ class PromptTests(unittest.TestCase):
             [{"type": "function", "function": {"name": "read_file"}}],
         )
         self.assertNotIn(TOOL_OPEN, prompt)
+
+    def test_malformed_tool_call_entries_are_skipped(self) -> None:
+        mixin = DeepSeekWebProtocolMixin()
+        rendered = mixin._render_message(
+            {
+                "role": "assistant",
+                "content": "kept",
+                "tool_calls": [
+                    7,
+                    {"function": 7},
+                    {"function": {"name": "read", "arguments": {"path": "a"}}},
+                ],
+            }
+        )
+        self.assertIn("kept", rendered)
+        self.assertIn('"name": "read"', rendered)
+        self.assertEqual(rendered.count('"name"'), 1)
+        self.assertEqual(
+            mixin._render_message(
+                {
+                    "role": "assistant",
+                    "content": "kept",
+                    "tool_calls": [7, {"function": []}],
+                }
+            ),
+            "## assistant\nkept",
+        )
+
+    def test_json_serialization_recursion_is_a_provider_error(self) -> None:
+        mixin = DeepSeekWebProtocolMixin()
+        mixin.config = {"tool_mode": "text"}
+        with (
+            patch(
+                "minimalcode.provider.deepseek_web.json.dumps",
+                side_effect=RecursionError,
+            ),
+            self.assertRaisesRegex(ProviderError, "JSON serialization"),
+        ):
+            mixin._ds_web_prompt(
+                [{"role": "user", "content": "hi"}],
+                [{"function": {"parameters": {}}}],
+            )
+
+    def test_non_json_tool_schema_is_a_provider_error(self) -> None:
+        mixin = DeepSeekWebProtocolMixin()
+        mixin.config = {"tool_mode": "text"}
+        with self.assertRaisesRegex(ProviderError, "JSON serialization"):
+            mixin._ds_web_prompt(
+                [{"role": "user", "content": "hi"}],
+                [{"function": {"parameters": object()}}],
+            )
+
+    def test_circular_tool_arguments_are_a_provider_error(self) -> None:
+        arguments: dict[str, object] = {}
+        arguments["loop"] = arguments
+        with self.assertRaisesRegex(ProviderError, "JSON serialization"):
+            DeepSeekWebProtocolMixin._render_message(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"function": {"name": "read", "arguments": arguments}}
+                    ],
+                }
+            )
+
+    def test_non_utf8_message_is_a_provider_error(self) -> None:
+        with self.assertRaisesRegex(ProviderError, "UTF-8"):
+            DeepSeekWebProtocolMixin._render_message(
+                {"role": "user", "content": "\ud800"}
+            )
 
 
 DSML_SAMPLE = (
@@ -315,14 +418,27 @@ class _FakeResponse:
 
     status_code = 200
 
-    def __init__(self, text: str):
+    def __init__(
+        self,
+        text: str,
+        *,
+        done: bool = True,
+        status: str | None = None,
+        thinking: str | None = None,
+    ):
         self.headers = {"content-type": "text/event-stream; charset=utf-8"}
         # Split into small chunks so the streaming filter is exercised too.
-        payload = json.dumps(
-            {"v": {"response": {"fragments": [{"type": "RESPONSE", "content": text}]}}},
-            ensure_ascii=False,
-        )
-        self._lines = [f"data: {payload}", "data: [DONE]"]
+        fragments = []
+        if thinking is not None:
+            fragments.append({"type": "THINK", "content": thinking})
+        fragments.append({"type": "RESPONSE", "content": text})
+        response: dict[str, object] = {"fragments": fragments}
+        if status is not None:
+            response["status"] = status
+        payload = json.dumps({"v": {"response": response}}, ensure_ascii=False)
+        self._lines = [f"data: {payload}"]
+        if done:
+            self._lines.append("data: [DONE]")
         self.closed = False
 
     def iter_lines(self):
@@ -335,7 +451,7 @@ class _FakeResponse:
 class _FakeProvider(DeepSeekWebProtocolMixin):
     """Drives the real mixin with the transport and handshake replaced."""
 
-    def __init__(self, replies: list[str], config: dict | None = None):
+    def __init__(self, replies: list[str | _FakeResponse], config: dict | None = None):
         self.protocol = "deepseek_web"
         self.config = {
             "base_url": "https://chat.deepseek.com",
@@ -365,7 +481,8 @@ class _FakeProvider(DeepSeekWebProtocolMixin):
     def _open(self, payload: dict):
         self.prompts.append(str(payload.get("prompt")))
         self.payloads.append(dict(payload))
-        return _FakeResponse(self._replies.pop(0))
+        reply = self._replies.pop(0)
+        return reply if isinstance(reply, _FakeResponse) else _FakeResponse(reply)
 
     def _sse_lines(self, response):
         return response.iter_lines()
@@ -450,6 +567,102 @@ class TurnTests(unittest.TestCase):
             provider.stream_chat([{"role": "user", "content": "读"}], tools=TOOLS)
         self.assertEqual(len(provider.prompts), 1)
 
+    def test_rejected_correction_attempts_do_not_emit_callbacks(self) -> None:
+        broken = TOOL_OPEN + '[{"name": "read", "arguments": {broken}}]' + TOOL_CLOSE
+        good = (
+            "accepted\n"
+            + TOOL_OPEN
+            + '[{"name": "read", "arguments": {"path": "a.txt"}}]'
+            + TOOL_CLOSE
+        )
+        provider = _FakeProvider(
+            [
+                broken,
+                _FakeResponse(broken, thinking="rejected"),
+                _FakeResponse(good),
+            ],
+            {"tool_parse_retries": 2},
+        )
+        seen_text: list[str] = []
+        seen_thinking: list[str] = []
+        notices: list[str] = []
+        provider.notify = notices.append
+        reply = provider.stream_chat(
+            [{"role": "user", "content": "读"}],
+            tools=TOOLS,
+            on_text=seen_text.append,
+            on_thinking=seen_thinking.append,
+        )
+        self.assertEqual(reply.content, "accepted")
+        self.assertEqual(reply.finish_reason, "tool_calls")
+        self.assertEqual(seen_text, [])
+        self.assertEqual(seen_thinking, [])
+        self.assertEqual(
+            len([notice for notice in notices if notice.startswith("[retry]")]), 2
+        )
+
+    def test_exhausted_corrections_do_not_emit_callbacks(self) -> None:
+        broken = TOOL_OPEN + '[{"name": "read", "arguments": {broken}}]' + TOOL_CLOSE
+        provider = _FakeProvider(
+            [broken, _FakeResponse(broken, thinking="rejected")],
+            {"tool_parse_retries": 1},
+        )
+        seen_text: list[str] = []
+        seen_thinking: list[str] = []
+        with self.assertRaises(_ToolParseError):
+            provider.stream_chat(
+                [{"role": "user", "content": "读"}],
+                tools=TOOLS,
+                on_text=seen_text.append,
+                on_thinking=seen_thinking.append,
+            )
+        self.assertEqual(seen_text, [])
+        self.assertEqual(seen_thinking, [])
+
+    def test_response_status_completes_a_tool_reply_without_done(self) -> None:
+        good = (
+            TOOL_OPEN
+            + '[{"name": "read", "arguments": {"path": "a.txt"}}]'
+            + TOOL_CLOSE
+        )
+        provider = _FakeProvider([_FakeResponse(good, done=False, status="FINISHED")])
+        reply = provider.stream_chat([{"role": "user", "content": "读"}], tools=TOOLS)
+        self.assertEqual(reply.finish_reason, "tool_calls")
+        self.assertEqual(len(reply.tool_calls), 1)
+
+    def test_missing_terminal_marker_makes_tool_reply_incomplete(self) -> None:
+        good = (
+            TOOL_OPEN
+            + '[{"name": "read", "arguments": {"path": "a.txt"}}]'
+            + TOOL_CLOSE
+        )
+        provider = _FakeProvider([_FakeResponse(good, done=False)])
+        reply = provider.stream_chat([{"role": "user", "content": "读"}], tools=TOOLS)
+        self.assertEqual(reply.finish_reason, "incomplete")
+        self.assertEqual(len(reply.tool_calls), 1)
+        self.assertEqual(len(provider.prompts), 1)
+
+    def test_unserializable_final_tool_arguments_are_provider_errors(self) -> None:
+        circular: dict[str, object] = {}
+        circular["loop"] = circular
+        for arguments in (circular, {"path": "\ud800"}):
+            with self.subTest(arguments=arguments):
+                tool_filter = Mock()
+                tool_filter.feed.return_value = ""
+                tool_filter.finish.return_value = ""
+                tool_filter.calls = [{"name": "read", "arguments": arguments}]
+                provider = _FakeProvider(["unused"])
+                with (
+                    patch(
+                        "minimalcode.provider.deepseek_web._ToolFilter",
+                        return_value=tool_filter,
+                    ),
+                    self.assertRaises(ProviderError),
+                ):
+                    provider.stream_chat(
+                        [{"role": "user", "content": "读"}], tools=TOOLS
+                    )
+
     def test_plain_answer_has_no_tool_calls(self) -> None:
         provider = _FakeProvider(["就是 42。"])
         reply = provider.stream_chat(
@@ -475,7 +688,7 @@ class _FakeJsonResponse:
         self.payload = json.dumps(payload).encode("utf-8")
         self.closed = False
 
-    def iter_bytes(self):
+    def iter_bytes(self, chunk_size: int = 64 * 1024):
         yield self.payload
 
     def read(self) -> bytes:
@@ -690,6 +903,38 @@ class PowChallengeTests(unittest.TestCase):
     def test_non_object_challenge_is_a_provider_error(self) -> None:
         with self.assertRaises(ProviderError):
             self._solver().header([])
+
+    def test_circular_challenge_payload_is_a_provider_error(self) -> None:
+        solver = self._solver()
+        solver._load = Mock()
+        solver._solve = Mock(return_value=1)
+        signature: dict[str, object] = {}
+        signature["loop"] = signature
+        challenge = {
+            "algorithm": "DeepSeekHashV1",
+            "challenge": "abc",
+            "salt": "salt",
+            "expire_at": 1,
+            "difficulty": 1,
+            "signature": signature,
+        }
+        with self.assertRaisesRegex(ProviderError, "JSON serialization"):
+            solver.header(challenge)
+
+    def test_non_utf8_challenge_is_a_provider_error_before_solving(self) -> None:
+        solver = self._solver()
+        solver._solve = Mock(return_value=1)
+        challenge = {
+            "algorithm": "DeepSeekHashV1",
+            "challenge": "\ud800",
+            "salt": "salt",
+            "expire_at": 1,
+            "difficulty": 1,
+            "signature": "sig",
+        }
+        with self.assertRaisesRegex(ProviderError, "UTF-8"):
+            solver.header(challenge)
+        solver._solve.assert_not_called()
 
 
 class HandshakeBodyTests(unittest.TestCase):

@@ -1,5 +1,18 @@
 "use strict";
 
+// Remote servers require a token. Keep it out of storage and the address bar;
+// only this in-memory copy is added to API requests.
+let authToken = "";
+const authFragment = new URLSearchParams(window.location.hash.slice(1));
+if (authFragment.has("token")) {
+  authToken = authFragment.get("token") || "";
+  history.replaceState(
+    null,
+    "",
+    window.location.pathname + window.location.search,
+  );
+}
+
 /* MinimalCode 的网页界面，结构对齐 deepseek-ai/chat-demo。
 
    页面只是同一个 agent 的另一个前端：会话、工具、设置都由本地服务提供，
@@ -112,6 +125,13 @@ function apiError(payload, response) {
   return (payload && payload.error) || `${response.status} ${response.statusText}`;
 }
 
+function fetchWithAuth(path, init = {}) {
+  if (!authToken) return fetch(path, init);
+  const headers = new Headers(init.headers);
+  headers.set("X-MinimalCode-Token", authToken);
+  return fetch(path, { ...init, headers });
+}
+
 async function api(path, body) {
   const init =
     body === undefined
@@ -121,7 +141,7 @@ async function api(path, body) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         };
-  const response = await fetch(path, init);
+  const response = await fetchWithAuth(path, init);
   const text = await response.text();
   let payload = {};
   if (text) {
@@ -720,7 +740,7 @@ async function uploadFile(file, mode) {
   try {
     if (mode === "ocr") {
       toast("正在识别文字…");
-      const response = await fetch(`/api/ocr${query}`, {
+      const response = await fetchWithAuth(`/api/ocr${query}`, {
         method: "POST",
         body: file,
       });
@@ -738,7 +758,7 @@ async function uploadFile(file, mode) {
       return;
     }
     toast(`正在上传「${file.name}」…`);
-    const response = await fetch(`/api/attach${query}`, {
+    const response = await fetchWithAuth(`/api/attach${query}`, {
       method: "POST",
       body: file,
     });
@@ -830,7 +850,7 @@ async function toggleRecording() {
     if (!wav.byteLength) return;
     toast("正在转写…");
     try {
-      const response = await fetch("/api/transcribe?name=voice.wav", {
+      const response = await fetchWithAuth("/api/transcribe?name=voice.wav", {
         method: "POST",
         body: wav,
       });
@@ -841,7 +861,7 @@ async function toggleRecording() {
         toast("没有识别到语音");
         return;
       }
-      dom.prompt.value = dom.prompt.value ? `${dom.prompt.value}${text}` : text;
+      dom.prompt.value = dom.prompt.value ? `${dom.prompt.value}\n${text}` : text;
       autoGrow();
       dom.prompt.focus();
     } catch (error) {
@@ -859,7 +879,7 @@ async function speakAnswer(button, text) {
   if (!text || !text.trim() || button.dataset.busy === "true") return;
   button.dataset.busy = "true";
   try {
-    const response = await fetch("/api/speech", {
+    const response = await fetchWithAuth("/api/speech", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),
@@ -1330,7 +1350,7 @@ async function send() {
   updateSendState();
 
   try {
-    const response = await fetch("/api/chat", {
+    const response = await fetchWithAuth("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: text }),
@@ -1669,10 +1689,27 @@ function cacheDom() {
   dom.toast = $("toast");
 }
 
+function insertPromptNewline() {
+  const value = dom.prompt.value;
+  const start = dom.prompt.selectionStart ?? value.length;
+  const end = dom.prompt.selectionEnd ?? start;
+  dom.prompt.setRangeText("\n", start, end, "end");
+  autoGrow();
+}
+
 function bindEvents() {
   dom.prompt.addEventListener("input", autoGrow);
   dom.prompt.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    if (event.key !== "Enter" || event.isComposing) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      // Some desktop browsers reserve modified Enter before the textarea gets
+      // its default insertion. Apply the newline explicitly so Ctrl+Enter,
+      // Cmd+Enter, and Alt+Enter always stay in the composer.
+      event.preventDefault();
+      insertPromptNewline();
+      return;
+    }
+    if (!event.shiftKey) {
       event.preventDefault();
       send();
     }
@@ -1762,7 +1799,6 @@ function bindEvents() {
       applyTheme();
     });
   }
-  dom.providerSelect.addEventListener("change", fillProviderFields);
   dom.providerSelect.addEventListener("change", fillProviderFields);
   dom.apiKeyChange.addEventListener("click", () => {
     dom.apiKeySaved.hidden = true;

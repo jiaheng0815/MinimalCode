@@ -112,7 +112,7 @@ def decode_message(text: str) -> dict[str, Any]:
     """Parse one JSON-RPC message, rejecting shapes the protocol disallows."""
     try:
         message = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise MCPError(f"invalid JSON from server: {exc}") from exc
     if not isinstance(message, dict):
         raise MCPError("JSON-RPC message must be an object")
@@ -143,7 +143,7 @@ def error_from(message: Mapping[str, Any]) -> MCPError:
     if data is not None:
         try:
             rendered = json.dumps(data, ensure_ascii=False)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             rendered = str(data)
         if len(rendered) <= 400:
             detail += f": {rendered}"
@@ -255,7 +255,7 @@ def content_text(result: Mapping[str, Any], *, limit: int) -> tuple[str, bool]:
         if isinstance(structured, (dict, list)):
             try:
                 parts.append(json.dumps(structured, ensure_ascii=False, indent=2))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 pass
     if not parts:
         return "", False

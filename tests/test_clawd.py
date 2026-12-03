@@ -217,6 +217,30 @@ class ProbeTests(unittest.TestCase):
             status = self._probe(Path(tmp), collector.port)
         self.assertEqual(status, 204)
 
+    def test_surrogate_metadata_is_escaped_without_changing_values(self) -> None:
+        from minimalcode.clawd import probe_state
+
+        agent_id = "custom-minimalcode-\ud800"
+        session_id = "会话-\ud801"
+        cwd = Path("工作区-\ud802")
+        with _StateCollector() as collector, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / "runtime.json"
+            runtime.write_text(
+                json.dumps({"app": "clawd-on-desk", "port": collector.port}),
+                encoding="utf-8",
+            )
+            status = probe_state(
+                agent_id=agent_id,
+                session_id=session_id,
+                cwd=cwd,
+                runtime_file=runtime,
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(collector.payloads[0]["agent_id"], agent_id)
+        self.assertEqual(collector.payloads[0]["session_id"], session_id)
+        self.assertEqual(collector.payloads[0]["cwd"], str(cwd))
+
     def test_offline_clawd_reports_none(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             from minimalcode.clawd import probe_state
@@ -294,6 +318,78 @@ class BridgeReportingTests(unittest.TestCase):
             collector.payloads[0]["agent_id"], "custom-minimalcode-0123456789ab"
         )
         self.assertEqual(collector.payloads[0]["session_id"], "session-1")
+
+    def test_full_queue_retains_session_end_and_stops_worker(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        posted: list[dict[str, object]] = []
+
+        def post(payload: dict[str, object]) -> None:
+            entered.set()
+            release.wait(5)
+            posted.append(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = ClawdBridge(
+                agent_id="custom-minimalcode-0123456789ab",
+                session_id="session-1",
+                cwd=Path(tmp),
+                runtime_file=Path(tmp) / "absent.json",
+            )
+            self.addCleanup(bridge.close)
+            self.addCleanup(release.set)
+            bridge._post = post
+            bridge.session_start()
+            self.assertTrue(entered.wait(5))
+            for index in range(bridge._queue.maxsize or 0):
+                bridge.tool_start(f"tool-{index}")
+            self.assertEqual(bridge._queue.qsize(), bridge._queue.maxsize)
+
+            bridge.session_end()
+            bridge.close(flush_timeout=0.01)
+            release.set()
+            self.assertIsNotNone(bridge._thread)
+            bridge._thread.join(5)
+
+        self.assertFalse(bridge._thread.is_alive())
+        self.assertEqual(list(bridge._queue.queue), [])
+        self.assertEqual(posted[-1]["event"], "SessionEnd")
+        self.assertEqual(
+            sum(item["event"] == "SessionEnd" for item in posted),
+            1,
+        )
+        tool_names = [str(item.get("tool_name")) for item in posted]
+        self.assertNotIn("tool-0", tool_names)
+        self.assertNotIn("tool-1", tool_names)
+
+    def test_surrogate_metadata_does_not_kill_the_worker(self) -> None:
+        agent_id = "custom-minimalcode-\ud800"
+        session_id = "会话-\ud801"
+        with _StateCollector() as collector, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd = root / "工作区-\ud802"
+            runtime = root / "runtime.json"
+            runtime.write_text(
+                json.dumps({"app": "clawd-on-desk", "port": collector.port}),
+                encoding="utf-8",
+            )
+            bridge = ClawdBridge(
+                agent_id=agent_id,
+                session_id=session_id,
+                cwd=cwd,
+                runtime_file=runtime,
+            )
+            bridge.session_start()
+            bridge.shutdown()
+            self.assertIsNotNone(bridge._thread)
+            bridge._thread.join(5)
+
+        self.assertFalse(bridge._thread.is_alive())
+        self.assertEqual(len(collector.payloads), 2)
+        self.assertEqual(collector.payloads[0]["agent_id"], agent_id)
+        self.assertEqual(collector.payloads[0]["session_id"], session_id)
+        self.assertEqual(collector.payloads[0]["cwd"], str(cwd))
+        self.assertEqual(collector.payloads[-1]["event"], "SessionEnd")
 
     def test_disabled_bridge_drops_everything(self) -> None:
         bridge = disabled_bridge()

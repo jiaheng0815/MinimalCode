@@ -11,7 +11,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import ClassVar
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from minimalcode.cli import _apply_sandbox_overrides, _parser, run
 from minimalcode.config import ConfigError, ensure_config, load_settings
@@ -26,7 +26,7 @@ from minimalcode.sandbox import (
     available_backends,
     is_sensitive_path,
 )
-from minimalcode.sandbox.execution import _posix_limits
+from minimalcode.sandbox.execution import _execute, _posix_limits
 from minimalcode.shell import detect_shell, run_shell
 from minimalcode.tools import ToolRuntime
 
@@ -629,6 +629,53 @@ class ExecutionBaselineTests(SandboxTestBase):
             self.assertEqual(_decode_output(None), "")
             # Undecodable bytes still produce text rather than an exception.
             self.assertEqual(_decode_output(b"ok\xff\xfe"), "ok��")
+
+    def test_second_reader_start_failure_cleans_up_without_masking_error(self) -> None:
+        class Reader:
+            def __init__(self, **kwargs: object) -> None:
+                self.ident: int | None = None
+                self.joined = False
+                readers.append(self)
+
+            def start(self) -> None:
+                starts.append(self)
+                if len(starts) == 2:
+                    raise RuntimeError("second reader failed to start")
+                self.ident = id(self)
+
+            def join(self, timeout: float) -> None:
+                if self.ident is None:
+                    raise RuntimeError("cannot join an unstarted reader")
+                self.joined = True
+
+        readers: list[Reader] = []
+        starts: list[Reader] = []
+        process = Mock(stdout=io.BytesIO(), stderr=io.BytesIO())
+        process.wait.return_value = 0
+        with (
+            patch(
+                "minimalcode.sandbox.execution.subprocess.Popen",
+                return_value=process,
+            ),
+            patch("minimalcode.sandbox.execution.threading.Thread", side_effect=Reader),
+            patch("minimalcode.sandbox.execution._terminate_tree") as terminate,
+            self.assertRaisesRegex(RuntimeError, "second reader failed to start"),
+        ):
+            _execute(
+                [sys.executable, "-c", "pass"],
+                cwd=self.workspace,
+                timeout=1,
+                max_output_chars=1000,
+                env={},
+                stdin_text=None,
+                shell_label="test",
+            )
+
+        terminate.assert_called_once_with(process)
+        process.wait.assert_not_called()
+        self.assertEqual(len(readers), 2)
+        self.assertTrue(readers[0].joined)
+        self.assertFalse(readers[1].joined)
 
     def test_unavailable_backend_refuses_to_execute(self) -> None:
         tools = self._tools(backend="bwrap")

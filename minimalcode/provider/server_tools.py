@@ -148,7 +148,8 @@ def _error_code(content: Any) -> str | None:
         return _text(content.get("error_code"), 200)
     if isinstance(content, list) and content:
         first = content[0]
-        if isinstance(first, dict) and first.get("type", "").endswith("_error"):
+        first_type = _text(first.get("type")) if isinstance(first, dict) else None
+        if first_type and first_type.endswith("_error"):
             return _text(first.get("error_code"), 200) or "unavailable"
     return None
 
@@ -179,10 +180,12 @@ def chat_blocks(message: Any) -> list[dict[str, Any]]:
     if not isinstance(message, dict):
         return []
     blocks: list[dict[str, Any]] = []
-    for step in message.get("server_tool_calls") or []:
+    steps = message.get("server_tool_calls")
+    for step in steps if isinstance(steps, list) else []:
         if not isinstance(step, dict):
             continue
-        for call in step.get("calls") or []:
+        calls = step.get("calls")
+        for call in calls if isinstance(calls, list) else []:
             parsed = chat_call_block(call)
             if parsed is not None:
                 blocks.append(parsed)
@@ -273,7 +276,8 @@ def responses_citations(content: Any) -> list[dict[str, Any]]:
         for part in parts if isinstance(parts, list) else [item]:
             if not isinstance(part, dict):
                 continue
-            for raw in part.get("annotations") or []:
+            annotations = part.get("annotations")
+            for raw in annotations if isinstance(annotations, list) else []:
                 if not isinstance(raw, dict) or raw.get("type") != "url_citation":
                     continue
                 url = _text(raw.get("url"), _MAX_URL)
@@ -351,17 +355,18 @@ def anthropic_blocks(content: Any) -> list[dict[str, Any]]:
 
 def anthropic_citations(content: Any) -> list[dict[str, Any]]:
     """Normalize ``citations`` on Messages text blocks."""
-    citations: list[dict[str, Any]] = []
+    normalized: list[dict[str, Any]] = []
     for item in content if isinstance(content, list) else []:
         if not isinstance(item, dict) or _text(item.get("type")) != "text":
             continue
-        for raw in item.get("citations") or []:
+        citations = item.get("citations")
+        for raw in citations if isinstance(citations, list) else []:
             if not isinstance(raw, dict):
                 continue
             url = _text(raw.get("url"), _MAX_URL)
             if not url:
                 continue
-            citations.append(
+            normalized.append(
                 {
                     "url": url,
                     "title": _text(raw.get("title"), _MAX_TITLE) or url,
@@ -369,7 +374,7 @@ def anthropic_citations(content: Any) -> list[dict[str, Any]]:
                     "end": None,
                 }
             )
-    return citations
+    return normalized
 
 
 def anthropic_citation_delta(raw: Any) -> dict[str, Any] | None:
@@ -413,6 +418,7 @@ def chat_replay(blocks: Any) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     for item in read_links(blocks):
         action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        page = item.get("page") if isinstance(item.get("page"), dict) else {}
         calls.append(
             {
                 "index": len(calls),
@@ -421,12 +427,10 @@ def chat_replay(blocks: Any) -> list[dict[str, Any]]:
                 "kind": "read_link",
                 "action": {
                     "type": "read_link",
-                    "url": action.get("url")
-                    or (item.get("page") or {}).get("url")
-                    or "",
+                    "url": action.get("url") or page.get("url") or "",
                 },
                 "status": "completed",
-                "page": item.get("page"),
+                "page": page,
                 "signature": item.get("signature"),
             }
         )
@@ -439,8 +443,9 @@ def anthropic_replay(blocks: Any) -> list[dict[str, Any]]:
     """Build the Messages content blocks for a replayed turn."""
     out: list[dict[str, Any]] = []
     for item in read_links(blocks):
-        page = item.get("page") or {}
-        url = item.get("action", {}).get("url") or page.get("url") or ""
+        page = item.get("page") if isinstance(item.get("page"), dict) else {}
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        url = action.get("url") or page.get("url") or ""
         call_id = item.get("id") or f"srvtoolu_{len(out)}"
         out.append(
             {
@@ -481,8 +486,9 @@ def responses_replay(blocks: Any) -> list[dict[str, Any]]:
     """Build the Responses input items for a replayed turn."""
     items: list[dict[str, Any]] = []
     for item in read_links(blocks):
-        page = item.get("page") or {}
-        url = item.get("action", {}).get("url") or page.get("url") or ""
+        page = item.get("page") if isinstance(item.get("page"), dict) else {}
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        url = action.get("url") or page.get("url") or ""
         items.append(
             {
                 "type": "web_search_call",
@@ -514,14 +520,20 @@ def activity(block: Any) -> str:
         "deep_image_search": "deep image search",
     }
     label = labels.get(str(block.get("kind") or "search"), str(block.get("kind")))
-    queries = " / ".join(action.get("queries") or [])
+    raw_queries = action.get("queries")
+    queries = (
+        " / ".join(item for item in raw_queries if isinstance(item, str))
+        if isinstance(raw_queries, list)
+        else ""
+    )
     detail = queries or action.get("url") or action.get("pattern") or ""
+    sources = block.get("sources")
     if block.get("error"):
         suffix = f" ({block['error']})"
     elif str(block.get("status") or "") == "in_progress":
         suffix = "..."
-    elif block.get("sources"):
-        suffix = f" ({len(block['sources'])} results)"
+    elif isinstance(sources, list) and sources:
+        suffix = f" ({len(sources)} results)"
     elif block.get("page"):
         suffix = " (page)"
     else:

@@ -41,7 +41,7 @@ def _read_json(path: Path, *, missing_ok: bool = False) -> dict[str, Any]:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: top-level value must be an object")

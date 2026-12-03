@@ -85,11 +85,13 @@ class ThinkingLog:
             text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
+        except UnicodeError:
+            return {}
         except OSError as exc:
             raise ConfigError(f"cannot read {self.path}: {exc}") from exc
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             # A truncated or hand-edited file must not break the page; the next
             # write replaces it with a document this module can read.
             return {}
@@ -109,7 +111,10 @@ class ThinkingLog:
     def _save(self, data: dict[str, Any]) -> None:
         document = dict(data)
         document["version"] = _VERSION
-        text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        try:
+            text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ConfigError(f"cannot serialize {self.path}: {exc}") from exc
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, temp_name = tempfile.mkstemp(prefix=".thinking.", dir=self.path.parent)
@@ -117,7 +122,9 @@ class ThinkingLog:
             raise ConfigError(f"cannot write {self.path}: {exc}") from exc
         temp_path = Path(temp_name)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            with os.fdopen(
+                fd, "w", encoding="utf-8", errors="backslashreplace", newline="\n"
+            ) as handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())

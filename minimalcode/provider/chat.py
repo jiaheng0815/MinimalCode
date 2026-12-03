@@ -18,7 +18,7 @@ from .common import (
     strip_sse_bom,
     tool_arguments,
 )
-from .types import ProviderReply, ToolCall
+from .types import ProviderReply, ToolCall, _validate_tool_call_ids
 
 
 class ChatProtocolMixin:
@@ -168,7 +168,7 @@ class ChatProtocolMixin:
                     continue
                 try:
                     event = json.loads(data)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     # Unknown SSE fields are ignored; malformed JSON is not a
                     # protocol event and must not abort an otherwise valid stream.
                     continue
@@ -365,6 +365,7 @@ class ChatProtocolMixin:
             # cleanly with no content is a legal empty answer, while one that died
             # without a terminal event is a broken response.
             raise ProviderError("provider returned an empty stream")
+        _validate_tool_call_ids(tool_calls)
         return ProviderReply(
             content="".join(content_parts),
             tool_calls=tool_calls,
@@ -435,6 +436,7 @@ class ChatProtocolMixin:
             # A non-streaming response has no live events to miss: the whole
             # list is available at once.
             self._emit_server_tool(server_blocks)
+        _validate_tool_call_ids(calls)
         return ProviderReply(
             content=content,
             tool_calls=calls,

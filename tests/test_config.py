@@ -358,6 +358,65 @@ class ConfigTests(unittest.TestCase):
                     with self.assertRaises(ConfigError):
                         load_settings(home, require_file=True)
 
+    def test_safety_check_level_is_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            path = ensure_config(home)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["providers"]["deepseek"]["safety_check"] = {"level": "extreme"}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "safety_check.level"):
+                load_settings(home, require_file=True)
+
+    def test_deeply_nested_settings_are_a_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            nested = "[" * 2_000 + "0" + "]" * 2_000
+            (home / "settings.json").write_text(
+                '{"unknown":' + nested + "}",
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(ConfigError):
+                load_settings(home, require_file=True)
+
+    def test_non_string_reminder_platform_is_a_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            (home / "settings.json").write_text(
+                json.dumps({"reminder": {"platform": ["App"]}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigError, "reminder.platform"):
+                load_settings(home)
+
+    def test_non_string_protocol_is_a_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            path = ensure_config(home)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["providers"]["deepseek"]["protocol"] = []
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "unsupported protocol"):
+                load_settings(home, require_file=True)
+
+    def test_latest_reminder_is_a_boolean_and_expands_from_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            path = ensure_config(home)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["providers"]["deepseek"]["latest_reminder"] = "false"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "latest_reminder"):
+                load_settings(home, require_file=True)
+
+            data["providers"]["deepseek"]["latest_reminder"] = "${TEST_REMINDER}"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with patch.dict(os.environ, {"TEST_REMINDER": "false"}):
+                settings = load_settings(home, require_file=True)
+                _, provider = settings.provider_config("deepseek")
+            self.assertIs(provider["latest_reminder"], False)
+
     def test_unresolved_provider_environment_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)

@@ -137,6 +137,90 @@ class SessionTests(unittest.TestCase):
             first = json.loads(session.path.read_text(encoding="utf-8").splitlines()[0])
             self.assertEqual(first["session_id"], session.session_id)
 
+    def test_list_uses_the_provider_from_a_later_meta_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            store = SessionStore(load_settings(root / ".MinimalCode"))
+            session = store.create(workspace, provider="alpha", model="m1", save=True)
+            session.append_event(
+                {
+                    "type": "meta",
+                    "provider": "beta",
+                    "model": "m2",
+                    "workspace": str(workspace),
+                }
+            )
+
+            loaded = store.load(session.path)
+            row = store.list()[0]
+
+            self.assertEqual(
+                (row["provider"], row["model"]),
+                (loaded.provider, loaded.model),
+            )
+            self.assertEqual((loaded.provider, loaded.model), ("beta", "m2"))
+
+    def test_list_finds_a_title_after_the_fast_scan_window(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            store = SessionStore(load_settings(root / ".MinimalCode"))
+            session = store.create(workspace, provider="test", model="model", save=True)
+            for index in range(70):
+                session.append_message({"role": "user", "content": f"message {index}"})
+            session.set_title("late title")
+
+            row = store.list()[0]
+
+            self.assertEqual(row["title"], "late title")
+            self.assertEqual(store.load(session.path).title, "late title")
+
+    def test_malformed_later_meta_does_not_override_the_header(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            store = SessionStore(load_settings(root / ".MinimalCode"))
+            session = store.create(workspace, provider="alpha", model="m1", save=True)
+            session.append_event(
+                {
+                    "type": "meta",
+                    "provider": None,
+                    "model": [],
+                    "workspace": "",
+                }
+            )
+
+            row = store.list()[0]
+            loaded = store.load(session.path)
+
+            self.assertEqual((row["provider"], row["model"]), ("alpha", "m1"))
+            self.assertEqual((loaded.provider, loaded.model), ("alpha", "m1"))
+        self.assertEqual(row["workspace"], str(workspace.resolve()))
+
+    def test_deeply_nested_transcript_lines_are_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            store = SessionStore(load_settings(root / ".MinimalCode"))
+            session = store.create(workspace, provider="test", model="model", save=True)
+            nested = "[" * 2_000 + "0" + "]" * 2_000
+            first_line = session.path.read_text(encoding="utf-8").splitlines()[0]
+            session.path.write_text(
+                first_line + '\n{"type":"message","message":' + nested + "}\n",
+                encoding="utf-8",
+            )
+
+            loaded = store.load(session.path)
+            row = store.list()[0]
+
+            self.assertEqual(loaded.messages, [])
+            self.assertEqual(row["session_id"], session.session_id)
+
     def test_prune_keeps_the_recorded_title(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -42,7 +42,10 @@ def _workspace_key(cwd: Path) -> str:
 
 
 def _compact_json(value: Any) -> str:
-    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    try:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("session data cannot be serialized") from exc
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
@@ -222,7 +225,7 @@ class Session:
                 for line in handle:
                     try:
                         event = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(event, dict) or event.get("type") != "meta":
                         continue
@@ -390,7 +393,7 @@ class SessionStore:
         try:
             with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
                 event = json.loads(handle.readline())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             return None
         if isinstance(event, dict) and event.get("type") == "meta":
             return event
@@ -435,7 +438,7 @@ class SessionStore:
                 for line in handle:
                     try:
                         event = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(event, dict):
                         continue
@@ -499,9 +502,10 @@ class SessionStore:
     def list(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for path in self._candidate_files():
-            first = self._first_event(path)
-            if first is None:
+            metadata = self._list_metadata(path)
+            if metadata is None:
                 continue
+            first, title = metadata
             rows.append(
                 {
                     "session_id": str(first.get("session_id") or path.stem),
@@ -509,35 +513,55 @@ class SessionStore:
                     "provider": str(first.get("provider") or ""),
                     "model": str(first.get("model") or ""),
                     "created_at": str(first.get("created_at") or ""),
-                    "title": self._session_title(path),
+                    "title": title,
                     "path": str(path),
                 }
             )
         return rows
 
-    # The title event is written once, right after the first answer, so it sits
-    # within the first handful of lines; a bounded scan keeps listing many
-    # sessions cheap instead of parsing every transcript in full.
-    _TITLE_SCAN_LINES = 64
+    @staticmethod
+    def _list_metadata(
+        path: Path,
+    ) -> tuple[dict[str, Any], str] | None:
+        """Read the metadata a session listing needs in one transcript pass.
 
-    def _session_title(self, path: Path) -> str:
-        """Return the conversation title recorded in ``path``, or an empty string."""
+        Provider switches append later meta events, and a title can arrive after
+        any number of messages. Reading only the first event and the first 64
+        lines made the list disagree with ``load`` for both fields.
+        """
+        header: dict[str, Any] | None = None
+        latest: dict[str, Any] | None = None
+        title = ""
         try:
             with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
-                for index, line in enumerate(handle):
-                    if index >= self._TITLE_SCAN_LINES:
-                        break
-                    if '"title"' not in line:
+                for line in handle:
+                    if '"type"' not in line:
                         continue
                     try:
                         event = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
-                    if not isinstance(event, dict) or event.get("type") != "title":
+                    if not isinstance(event, dict):
                         continue
-                    title = event.get("title")
-                    if isinstance(title, str):
-                        return title
+                    event_type = event.get("type")
+                    if event_type == "meta":
+                        if header is None:
+                            header = dict(event)
+                        latest = event
+                    elif event_type == "title":
+                        recorded = event.get("title")
+                        if isinstance(recorded, str):
+                            title = recorded
         except OSError:
-            return ""
-        return ""
+            return None
+        if header is None:
+            return None
+        if latest is not None:
+            for key in ("session_id", "workspace", "provider", "model"):
+                value = latest.get(key)
+                if not isinstance(value, str):
+                    continue
+                if key in {"session_id", "workspace"} and not value:
+                    continue
+                header[key] = value
+        return header, title

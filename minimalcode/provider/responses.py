@@ -17,7 +17,7 @@ from .common import (
     strip_sse_bom,
     tool_arguments,
 )
-from .types import ProviderReply, ToolCall
+from .types import ProviderReply, ToolCall, _validate_tool_call_ids
 
 
 class ResponsesProtocolMixin:
@@ -183,6 +183,43 @@ class ResponsesProtocolMixin:
         return "".join(content_parts), calls
 
     @staticmethod
+    def _merge_response_tool_calls(
+        output_calls: list[ToolCall], stream_calls: list[ToolCall]
+    ) -> list[ToolCall]:
+        """Reconcile completed output with calls already assembled from SSE."""
+        remaining = list(stream_calls)
+        merged: list[ToolCall] = []
+        for call in output_calls:
+            arguments_usable = bool(call.arguments.strip()) and (
+                call.arguments.strip() != "{}"
+            )
+            match_index = next(
+                (
+                    index
+                    for index, streamed in enumerate(remaining)
+                    if streamed.id == call.id
+                ),
+                None,
+            )
+            if match_index is None and not arguments_usable:
+                by_name = [
+                    index
+                    for index, streamed in enumerate(remaining)
+                    if streamed.name == call.name
+                ]
+                if len(by_name) == 1:
+                    match_index = by_name[0]
+            if match_index is not None:
+                match = remaining.pop(match_index)
+                if call.id != match.id:
+                    call.id = match.id
+                if not arguments_usable:
+                    call.arguments = match.arguments
+            merged.append(call)
+        merged.extend(remaining)
+        return merged
+
+    @staticmethod
     def _response_finish(response: dict[str, Any], has_calls: bool) -> str:
         """Map a Responses status object to a finish reason."""
         status = str(response.get("status") or "")
@@ -287,7 +324,7 @@ class ResponsesProtocolMixin:
                         continue
                     try:
                         event = json.loads(data)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(event, dict):
                         continue
@@ -425,9 +462,10 @@ class ResponsesProtocolMixin:
         finally:
             response.close()
 
-        output_text, output_calls = self._parse_responses_output(
-            final_response.get("output")
-        )
+        output = final_response.get("output")
+        if not isinstance(output, list):
+            output = []
+        output_text, output_calls = self._parse_responses_output(output)
         if output_text and not content_parts:
             content_parts.append(output_text)
             if on_text is not None:
@@ -437,40 +475,30 @@ class ResponsesProtocolMixin:
             content_parts.append(text)
             if on_text is not None:
                 on_text(text)
-
-        states = [
-            state
-            for state in call_states.values()
-            if state["name"] and state["arguments"]
-        ]
-        tool_calls: list[ToolCall] = []
-        for call in output_calls:
-            if call.arguments in {"", "{}"}:
-                # The completed output may repeat a call whose arguments were
-                # already streamed, sometimes with an empty string. Falling
-                # back to the assembled state keeps the tool call usable.
-                match = next(
-                    (state for state in states if state["id"] == call.id),
-                    None,
-                )
-                if match is None:
-                    by_name = [state for state in states if state["name"] == call.name]
-                    if len(by_name) == 1:
-                        match = by_name[0]
-                if match is not None:
-                    call.arguments = match["arguments"]
-            tool_calls.append(call)
-        if not tool_calls:
-            for index, state in enumerate(call_states.values()):
-                if not state["name"]:
+        if not reasoning_parts:
+            for item in output:
+                if not isinstance(item, dict) or item.get("type") != "reasoning":
                     continue
-                tool_calls.append(
-                    ToolCall(
-                        id=state["id"] or f"call_{index}",
-                        name=state["name"],
-                        arguments=state["arguments"] or "{}",
-                    )
+                reasoning = content_text(item.get("summary")) or content_text(
+                    item.get("content")
                 )
+                if reasoning:
+                    reasoning_parts.append(reasoning)
+                    if on_thinking is not None:
+                        on_thinking(reasoning)
+
+        stream_calls: list[ToolCall] = []
+        for index, state in enumerate(call_states.values()):
+            if not state["name"]:
+                continue
+            stream_calls.append(
+                ToolCall(
+                    id=state["id"] or f"call_{index}",
+                    name=state["name"],
+                    arguments=state["arguments"] or "{}",
+                )
+            )
+        tool_calls = self._merge_response_tool_calls(output_calls, stream_calls)
 
         if final_response:
             finish_reason = self._response_finish(final_response, bool(tool_calls))
@@ -481,7 +509,7 @@ class ResponsesProtocolMixin:
             finish_reason = "incomplete"
         from .server_tools import responses_blocks, responses_citations
 
-        server_blocks = responses_blocks(final_response.get("output"))
+        server_blocks = responses_blocks(output)
         if server_blocks and not self._server_steps:
             self._server_steps = server_blocks
         if not self._server_citations:
@@ -490,10 +518,11 @@ class ResponsesProtocolMixin:
             self._server_citations = responses_citations(
                 [
                     item
-                    for item in (final_response.get("output") or [])
+                    for item in output
                     if isinstance(item, dict) and item.get("type") == "message"
                 ]
             )
+        _validate_tool_call_ids(tool_calls)
         return ProviderReply(
             content="".join(content_parts),
             tool_calls=tool_calls,
@@ -502,6 +531,7 @@ class ResponsesProtocolMixin:
             title=self._response_title(final_response),
             server_tools=server_blocks or self._server_steps,
             citations=self._server_citations,
+            reasoning="".join(reasoning_parts),
         )
 
     def _parse_responses_payload(
@@ -520,29 +550,32 @@ class ResponsesProtocolMixin:
             )
             raise ProviderError(f"provider response failed: {detail}")
         output = data.get("output")
-        if not isinstance(output, list) and not isinstance(
-            data.get("output_text"), str
-        ):
+        if "output" not in data and not isinstance(data.get("output_text"), str):
             raise ProviderError("provider response has no output")
+        if not isinstance(output, list):
+            output = []
         content, calls = self._parse_responses_output(output)
         if not content and isinstance(data.get("output_text"), str):
             content = data["output_text"]
         if content and on_text is not None:
             on_text(content)
-        if on_thinking is not None and isinstance(output, list):
-            for item in output:
-                if not isinstance(item, dict) or item.get("type") != "reasoning":
-                    continue
-                reasoning = content_text(item.get("summary")) or content_text(
-                    item.get("content")
-                )
-                if reasoning:
+        reasoning_parts: list[str] = []
+        for item in output:
+            if not isinstance(item, dict) or item.get("type") != "reasoning":
+                continue
+            reasoning = content_text(item.get("summary")) or content_text(
+                item.get("content")
+            )
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                if on_thinking is not None:
                     on_thinking(reasoning)
         from .server_tools import responses_blocks, responses_citations
 
         server_blocks = responses_blocks(output)
         if server_blocks:
             self._emit_server_tool(server_blocks)
+        _validate_tool_call_ids(calls)
         return ProviderReply(
             content=content,
             tool_calls=calls,
@@ -553,10 +586,11 @@ class ResponsesProtocolMixin:
             citations=responses_citations(
                 [
                     item
-                    for item in (output if isinstance(output, list) else [])
+                    for item in output
                     if isinstance(item, dict) and item.get("type") == "message"
                 ]
             ),
+            reasoning="".join(reasoning_parts),
         )
 
     @staticmethod
@@ -623,7 +657,7 @@ class ResponsesProtocolMixin:
                 continue
             try:
                 event = json.loads(data)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(event, dict):
                 continue
@@ -714,7 +748,10 @@ class ResponsesProtocolMixin:
             return content
 
         if final_response:
-            has_output = isinstance(final_response.get("output"), list) or isinstance(
+            output = final_response.get("output")
+            if not isinstance(output, list):
+                output = []
+            has_output = "output" in final_response or isinstance(
                 final_response.get("output_text"), str
             )
             reply = None
@@ -727,38 +764,32 @@ class ResponsesProtocolMixin:
                     on_thinking=None if reasoning_parts else on_thinking,
                 )
             if reply is not None:
-                tool_calls = list(reply.tool_calls)
-                if tool_calls:
-                    for call in tool_calls:
-                        if call.arguments not in {"", "{}"}:
-                            continue
-                        match = next(
-                            (item for item in stream_calls if item.id == call.id),
-                            None,
-                        )
-                        if match is None:
-                            by_name = [
-                                item for item in stream_calls if item.name == call.name
-                            ]
-                            if len(by_name) == 1:
-                                match = by_name[0]
-                        if match is not None:
-                            call.arguments = match.arguments
-                else:
-                    tool_calls = stream_calls
+                tool_calls = self._merge_response_tool_calls(
+                    list(reply.tool_calls), stream_calls
+                )
                 finish_reason = reply.finish_reason
                 if tool_calls and not reply.tool_calls:
                     # The tool call came from SSE events rather than `output`, so
                     # the payload parser did not know to report `tool_calls`.
                     finish_reason = self._response_finish(final_response, True)
+                _validate_tool_call_ids(tool_calls)
                 return ProviderReply(
                     content=finish_content(reply.content),
                     tool_calls=tool_calls,
                     finish_reason=finish_reason,
-                    usage=reply.usage,
+                    usage=reply.usage or usage,
+                    provider_content=reply.provider_content,
+                    server_tools=reply.server_tools or self._server_steps,
+                    citations=reply.citations or self._server_citations,
+                    title=reply.title,
+                    reasoning="".join(reasoning_parts) or reply.reasoning,
                 )
             content = finish_content()
             if content or stream_calls:
+                from .server_tools import responses_blocks, responses_citations
+
+                server_tools = responses_blocks(output)
+                _validate_tool_call_ids(stream_calls)
                 return ProviderReply(
                     content=content,
                     tool_calls=stream_calls,
@@ -766,15 +797,23 @@ class ResponsesProtocolMixin:
                         final_response, bool(stream_calls)
                     ),
                     usage=usage,
+                    server_tools=server_tools or self._server_steps,
+                    citations=self._server_citations or responses_citations(output),
+                    title=self._response_title(final_response),
+                    reasoning="".join(reasoning_parts),
                 )
             raise ProviderError("provider response has no output")
         content = finish_content()
         if not content and not stream_calls:
             raise ProviderError("provider returned an empty stream")
+        _validate_tool_call_ids(stream_calls)
         return ProviderReply(
             content=content,
             tool_calls=stream_calls,
             finish_reason="incomplete",
+            server_tools=self._server_steps,
+            citations=self._server_citations,
+            reasoning="".join(reasoning_parts),
         )
 
     def _responses_regular_request(

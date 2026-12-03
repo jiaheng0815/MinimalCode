@@ -8,13 +8,17 @@ header propagation and stream parsing are covered without a listening socket.
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import patch
 
 import httpx2
@@ -26,13 +30,17 @@ from minimalcode.mcp import (
     MCPError,
     MCPManager,
     MCPServerConfig,
+    MCPTool,
     protocol,
     sanitize_tool_name,
 )
+from minimalcode.mcp import transport as mcp_transport
 from minimalcode.mcp.transport import (
     HTTPTransport,
     SSETransport,
+    StdioTransport,
     _payload_messages,
+    create_transport,
     stdio_environment,
 )
 from minimalcode.session import SessionStore
@@ -328,6 +336,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(schema["function"]["parameters"]["type"], "object")
         self.assertIsNone(protocol.tool_schema("fake", {"description": "no name"}))
 
+    def test_deeply_nested_messages_are_protocol_errors(self) -> None:
+        nested = "[" * 2_000 + "0" + "]" * 2_000
+
+        with self.assertRaises(MCPError):
+            protocol.decode_message(nested)
+
     def test_schema_conversion_bounds_the_description(self) -> None:
         schema = protocol.tool_schema(
             "fake",
@@ -528,6 +542,38 @@ class StdioClientTests(MCPTestBase):
         self.assertEqual(Path(cwd).resolve(), subdir.resolve())
         self.assertEqual(root, self.workspace.resolve().as_uri())
 
+    def test_rejected_cwd_never_starts_in_the_workspace(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        servers = self.stdio_server("denied", cwd=str(outside))
+        servers.update(self.stdio_server("ready"))
+        settings = self.settings_with(servers)
+        settings.data["sandbox"]["enabled"] = True
+        with patch(
+            "minimalcode.mcp.client.create_transport",
+            wraps=create_transport,
+        ) as created:
+            runtime = ToolRuntime(settings, self.workspace, detect_shell())
+        try:
+            summary = runtime.mcp.summary()
+            states = {server["name"]: server for server in summary["servers"]}
+            self.assertEqual(states["denied"]["state"], "error")
+            self.assertIn("cwd was rejected", states["denied"]["error"])
+            self.assertEqual(states["ready"]["state"], "ready")
+            self.assertTrue(any("cwd rejected" in note for note in summary["notes"]))
+            self.assertEqual(
+                [call.kwargs["label"] for call in created.call_args_list],
+                ["ready"],
+            )
+            self.assertEqual(created.call_args.kwargs["cwd"], self.workspace)
+            result = runtime.dispatch("mcp__ready__environ", {})
+            self.assertEqual(
+                Path(result["content"].split("|")[2]).resolve(),
+                self.workspace.resolve(),
+            )
+        finally:
+            runtime.mcp.close()
+
     def test_tool_name_collision_is_disambiguated(self) -> None:
         runtime = self.runtime(self.stdio_server())
         try:
@@ -597,6 +643,23 @@ class RuntimeIntegrationTests(MCPTestBase):
         finally:
             runtime.mcp.close()
 
+    def test_tools_allow_accepts_a_configured_failed_server(self) -> None:
+        settings = self.settings_with(
+            {"fake": {"transport": "stdio", "command": "definitely-missing"}}
+        )
+        settings.data["tools"]["allow"] = ["read", "mcp__fake"]
+        runtime = ToolRuntime(settings, self.workspace, detect_shell())
+        try:
+            self.assertEqual(runtime.mcp.server_names, frozenset({"fake"}))
+            self.assertEqual(runtime.allowed_tools, frozenset({"read"}))
+            self.assertEqual(runtime.mcp.summary()["servers"][0]["state"], "error")
+        finally:
+            runtime.mcp.close()
+
+        settings.data["tools"]["allow"] = ["read", "mcp__unknown"]
+        with self.assertRaisesRegex(ConfigError, "mcp__unknown"):
+            ToolRuntime(settings, self.workspace, detect_shell())
+
     def test_tools_allow_reports_unknown_mcp_tool_with_a_hint(self) -> None:
         settings = self.settings_with(self.stdio_server())
         settings.data["tools"]["allow"] = ["mcp__fake__typo"]
@@ -622,6 +685,106 @@ class RuntimeIntegrationTests(MCPTestBase):
             self.assertIn("--read-only", str(caught.exception))
         finally:
             runtime.mcp.close()
+
+    def test_agent_refresh_makes_server_selected_additions_dispatchable(self) -> None:
+        settings = self.settings_with(self.stdio_server())
+        settings.data["tools"]["allow"] = ["read", "mcp__fake"]
+        runtime = ToolRuntime(settings, self.workspace, detect_shell())
+        agent = object.__new__(Agent)
+        agent.tools = runtime
+        agent.tool_schemas = []
+        try:
+            runtime.dispatch("mcp__fake__expose_extra", {})
+            added = agent.refresh_tools()
+            self.assertIn("mcp__fake__extra", added)
+            self.assertIn("mcp__fake__extra", runtime.allowed_tools)
+            self.assertIn(
+                "mcp__fake__extra",
+                {schema["function"]["name"] for schema in agent.tool_schemas},
+            )
+            self.assertEqual(
+                runtime.dispatch("mcp__fake__extra", {})["content"],
+                "extra",
+            )
+        finally:
+            runtime.mcp.close()
+
+    def test_refresh_drops_disappeared_exact_tools_and_allows_an_empty_set(
+        self,
+    ) -> None:
+        settings = self.settings_with(self.stdio_server())
+        settings.data["tools"]["allow"] = ["mcp__fake__echo"]
+        runtime = ToolRuntime(settings, self.workspace, detect_shell())
+        client = runtime.mcp._clients[0]
+
+        def remove_tools() -> list[str]:
+            client.tools = []
+            return []
+
+        try:
+            with patch.object(client, "refresh", side_effect=remove_tools):
+                runtime.refresh_tools()
+            self.assertEqual(runtime.allowed_tools, frozenset())
+            self.assertEqual(runtime.mcp.tool_names, frozenset())
+            with self.assertRaisesRegex(ToolError, "unknown tool"):
+                runtime.dispatch("mcp__fake__echo", {})
+        finally:
+            runtime.mcp.close()
+
+    def test_unrestricted_refresh_tracks_additions_and_removals(self) -> None:
+        runtime = self.runtime(self.stdio_server())
+        client = runtime.mcp._clients[0]
+        try:
+            runtime.dispatch("mcp__fake__expose_extra", {})
+            runtime.refresh_tools()
+            self.assertIn("mcp__fake__extra", runtime.allowed_tools)
+
+            def remove_tools() -> list[str]:
+                client.tools = []
+                return []
+
+            with patch.object(client, "refresh", side_effect=remove_tools):
+                runtime.refresh_tools()
+            self.assertFalse(
+                any(name.startswith("mcp__") for name in runtime.allowed_tools)
+            )
+            self.assertIn("read", runtime.allowed_tools)
+        finally:
+            runtime.mcp.close()
+
+    def test_read_only_refresh_excludes_mutating_additions(self) -> None:
+        settings = self.settings_with(self.stdio_server())
+        runtime = ToolRuntime(
+            settings,
+            self.workspace,
+            detect_shell(),
+            read_only=True,
+        )
+        client = runtime.mcp._clients[0]
+        extra = MCPTool(
+            full_name="mcp__fake__extra",
+            tool_name="extra",
+            schema=protocol.tool_schema("fake", {"name": "extra"}),
+            read_only=False,
+        )
+        try:
+            client.tools.append(extra)
+            with patch.object(client, "refresh", return_value=[extra.full_name]):
+                runtime.refresh_tools()
+            self.assertIn("mcp__fake__echo", runtime.allowed_tools)
+            self.assertNotIn("mcp__fake__extra", runtime.allowed_tools)
+            with self.assertRaisesRegex(ToolError, "--read-only"):
+                runtime.dispatch("mcp__fake__extra", {})
+        finally:
+            runtime.mcp.close()
+
+    def test_agent_refresh_falls_back_for_a_manager_only_test_double(self) -> None:
+        manager = SimpleNamespace(refresh=lambda: ["mcp__fake__new"])
+        agent = object.__new__(Agent)
+        agent.tools = SimpleNamespace(mcp=manager)
+        with patch.object(agent, "_tool_schemas", return_value=[]):
+            self.assertEqual(agent.refresh_tools(), ["mcp__fake__new"])
+        self.assertEqual(agent.tool_schemas, [])
 
     def test_agent_loop_calls_an_mcp_tool_and_advertises_it(self) -> None:
         settings = self.settings_with(self.stdio_server())
@@ -675,7 +838,239 @@ class RuntimeIntegrationTests(MCPTestBase):
             runtime.mcp.close()
 
 
+class ManagerUnitTests(unittest.TestCase):
+    def client_with_tools(
+        self,
+        workspace: Path,
+        name: str,
+        raw_names: list[str],
+        *,
+        schema_server: str | None = None,
+    ) -> MCPClient:
+        client = MCPClient(
+            MCPServerConfig.from_settings(name, {"command": "unused"}),
+            workspace=workspace,
+        )
+        source = schema_server or name
+        client.tools = [
+            MCPTool(
+                full_name=sanitize_tool_name(source, raw_name),
+                tool_name=raw_name,
+                schema=protocol.tool_schema(source, {"name": raw_name}),
+                read_only=True,
+            )
+            for raw_name in raw_names
+        ]
+        client._tool_index = {tool.full_name: tool for tool in client.tools}
+        return client
+
+    def manager_with(self, workspace: Path, *clients: MCPClient) -> MCPManager:
+        manager = MCPManager(
+            configs=[client.config for client in clients],
+            workspace=workspace,
+        )
+        manager._clients = list(clients)
+        manager._reindex()
+        return manager
+
+    def assert_unique_schemas(self, manager: MCPManager, count: int) -> None:
+        schemas = manager.schemas()
+        names = [schema["function"]["name"] for schema in schemas]
+        self.assertEqual(len(names), count)
+        self.assertEqual(len(set(names)), count)
+        for name in names:
+            self.assertLessEqual(len(name), protocol.MAX_TOOL_NAME)
+            self.assertIsNotNone(re.fullmatch(r"[A-Za-z0-9_-]+", name))
+        for client in manager._clients:
+            self.assertEqual(
+                set(client._tool_index),
+                {tool.full_name for tool in client.tools},
+            )
+
+    def test_same_raw_tool_on_two_servers_is_unique_and_callable(self) -> None:
+        workspace = Path.cwd()
+        first = self.client_with_tools(workspace, "first", ["shared"])
+        second = self.client_with_tools(workspace, "second", ["shared"])
+        manager = self.manager_with(workspace, first, second)
+        self.assert_unique_schemas(manager, 2)
+        with (
+            patch.object(first, "call", return_value={"server": "first"}),
+            patch.object(second, "call", return_value={"server": "second"}),
+        ):
+            for name, (owner, _) in manager._tools.items():
+                self.assertEqual(manager.call(name, {})["server"], owner.name)
+
+    def test_duplicate_identical_names_on_one_server_are_kept(self) -> None:
+        workspace = Path.cwd()
+        raw_name = "t" * 100
+        client = self.client_with_tools(workspace, "fake", [raw_name, raw_name])
+        manager = self.manager_with(workspace, client)
+        self.assert_unique_schemas(manager, 2)
+        with patch.object(client, "call", return_value={"status": "success"}) as call:
+            for name in manager.tool_names:
+                manager.call(name, {})
+        self.assertEqual(call.call_count, 2)
+
+    def test_sanitized_server_name_collision_keeps_both_owners(self) -> None:
+        workspace = Path.cwd()
+        first = self.client_with_tools(
+            workspace,
+            "a-b",
+            ["echo"],
+            schema_server="a_b",
+        )
+        second = self.client_with_tools(
+            workspace,
+            "a_b",
+            ["echo"],
+            schema_server="a_b",
+        )
+        manager = self.manager_with(workspace, first, second)
+        self.assert_unique_schemas(manager, 2)
+        self.assertEqual(
+            {owner.name for owner, _ in manager._tools.values()},
+            {"a-b", "a_b"},
+        )
+        first_names = manager.tool_names_for_server("a-b")
+        second_names = manager.tool_names_for_server("a_b")
+        self.assertEqual(len(first_names), 1)
+        self.assertEqual(len(second_names), 1)
+        self.assertTrue(first_names.isdisjoint(second_names))
+        with (
+            patch.object(first, "call", return_value={"server": "a-b"}),
+            patch.object(second, "call", return_value={"server": "a_b"}),
+        ):
+            for name, (owner, _) in manager._tools.items():
+                self.assertEqual(manager.call(name, {})["server"], owner.name)
+
+    def test_generated_name_collision_is_retried(self) -> None:
+        workspace = Path.cwd()
+        first = self.client_with_tools(workspace, "a-b", ["echo"])
+        second = self.client_with_tools(workspace, "a_b", ["echo"])
+        manager = MCPManager(
+            configs=[first.config, second.config],
+            workspace=workspace,
+        )
+        manager._clients = [first, second]
+        with patch(
+            "minimalcode.mcp.manager._hashed_tool_name",
+            side_effect=["mcp__a_b__echo", "mcp__a_b__echo_retry"],
+        ):
+            manager._reindex()
+        self.assert_unique_schemas(manager, 2)
+        self.assertIn("mcp__a_b__echo_retry", manager.tool_names)
+
+
 class TransportTests(unittest.TestCase):
+    def test_stdio_discards_oversized_lines_in_bounded_chunks(self) -> None:
+        valid = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+        transport = StdioTransport("unused", cwd=Path.cwd(), env={})
+        transport._process = SimpleNamespace(
+            stdout=io.StringIO("x" * 100 + "\n" + valid + "\n" + "y" * 100 + "\n"),
+            poll=lambda: None,
+        )
+        with (
+            patch.object(mcp_transport, "_MAX_STDIO_LINE_CHARS", 80),
+            patch.object(mcp_transport, "_STDIO_DISCARD_CHARS", 8),
+        ):
+            transport._read_stdout()
+        self.assertEqual(transport.receive(0.01)["id"], 1)
+        with self.assertRaisesRegex(MCPError, "line exceeded 80 characters"):
+            transport.receive(0.01)
+        self.assertEqual(transport._queue.qsize(), 1)
+        self.assertLessEqual(len(transport._protocol_errors), 3)
+
+    def test_stdio_queue_overflow_fails_and_still_delivers_sentinel(self) -> None:
+        transport = StdioTransport("unused", cwd=Path.cwd(), env={})
+        self.assertEqual(transport._queue.maxsize, mcp_transport._QUEUE_SIZE)
+        for index in range(transport._queue.maxsize):
+            transport._queue.put_nowait({"id": index})
+        self.assertFalse(transport._enqueue({"id": "overflow"}))
+        self.assertLessEqual(transport._queue.qsize(), transport._queue.maxsize)
+        for _ in range(transport._queue.maxsize - 1):
+            self.assertIsInstance(transport.receive(0.01), dict)
+        with self.assertRaisesRegex(MCPError, "queue overflow"):
+            transport.receive(0.01)
+        with self.assertRaisesRegex(MCPError, "queue overflow"):
+            transport.receive(0.01)
+        self.assertEqual(transport._queue.qsize(), 1)
+
+    def test_http_and_sse_queues_are_bounded_and_fail_on_overflow(self) -> None:
+        transports = [
+            HTTPTransport("https://example.test/mcp", timeout=5),
+            SSETransport(
+                "https://example.test/sse",
+                timeout=5,
+                startup_timeout=5,
+            ),
+        ]
+        for transport in transports:
+            with self.subTest(transport=type(transport).__name__):
+                self.assertEqual(transport._queue.maxsize, mcp_transport._QUEUE_SIZE)
+                for index in range(transport._queue.maxsize):
+                    transport._queue.put_nowait({"id": index})
+                self.assertFalse(transport._enqueue({"id": "overflow"}))
+                for _ in range(transport._queue.maxsize - 1):
+                    self.assertIsInstance(transport.receive(0.01), dict)
+                with self.assertRaisesRegex(MCPError, "queue overflow"):
+                    transport.receive(0.01)
+                with self.assertRaisesRegex(MCPError, "queue overflow"):
+                    transport.receive(0.01)
+                self.assertEqual(transport._queue.qsize(), 1)
+
+    def test_sse_post_stream_reads_only_a_bounded_error_body(self) -> None:
+        class ResponseStream:
+            status_code = 500
+            headers: ClassVar[dict[str, str]] = {}
+            closed = False
+
+            def __init__(self) -> None:
+                self.chunk_sizes: list[int | None] = []
+                self.reads = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.closed = True
+                return False
+
+            def iter_bytes(self, chunk_size=None):
+                self.chunk_sizes.append(chunk_size)
+                self.reads += 1
+                yield b"x" * (mcp_transport._ERROR_BODY_CHARS + 100)
+                yield b"must-not-be-read"
+
+        class Client:
+            def __init__(self) -> None:
+                self.response = ResponseStream()
+                self.calls: list[tuple[str, str]] = []
+
+            def stream(self, method, url, **kwargs):
+                self.calls.append((method, url))
+                return self.response
+
+            def close(self) -> None:
+                return None
+
+        transport = SSETransport(
+            "https://example.test/sse",
+            timeout=5,
+            startup_timeout=5,
+        )
+        fake = Client()
+        transport._client = fake
+        transport._post_url = "https://example.test/messages"
+        with self.assertRaises(MCPError) as caught:
+            transport.send(protocol.request_message(1, "tools/list"))
+        self.assertIn("HTTP 500", str(caught.exception))
+        self.assertIn("x" * mcp_transport._ERROR_BODY_CHARS, str(caught.exception))
+        self.assertNotIn("must-not-be-read", str(caught.exception))
+        self.assertEqual(fake.calls, [("POST", "https://example.test/messages")])
+        self.assertEqual(fake.response.reads, 1)
+        self.assertEqual(fake.response.chunk_sizes, [mcp_transport._BODY_READ_CHUNK])
+        self.assertTrue(fake.response.closed)
+
     def test_stdio_environment_keeps_a_safe_baseline_only(self) -> None:
         with patch.dict(os.environ, {"SECRET_TOKEN": "hidden", "PATH": "/bin"}):
             env = stdio_environment({"MCP_TEST_TOKEN": "visible"})
@@ -693,6 +1088,9 @@ class TransportTests(unittest.TestCase):
             _payload_messages("not json")
         with self.assertRaises(MCPError):
             _payload_messages('{"id": 1}')
+        nested = "[" * 2_000 + "0" + "]" * 2_000
+        with self.assertRaises(MCPError):
+            _payload_messages(nested)
 
     def test_http_transport_posts_session_headers_and_reads_sse(self) -> None:
         seen: list[tuple[dict, dict]] = []
@@ -791,16 +1189,27 @@ class TransportTests(unittest.TestCase):
                     ]
                 )
 
+        class PostStream:
+            status_code = 202
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def iter_bytes(self, chunk_size=None):
+                return iter(())
+
         class Client:
             def __init__(self) -> None:
                 self.posted: list[tuple[str, dict]] = []
 
-            def stream(self, method, url, headers=None, timeout=None):
+            def stream(self, method, url, headers=None, timeout=None, content=None):
+                if method == "POST":
+                    self.posted.append((url, json.loads(content)))
+                    return PostStream()
                 return Stream()
-
-            def post(self, url, content=None, headers=None, timeout=None):
-                self.posted.append((url, json.loads(content)))
-                return httpx2.Response(202)
 
             def close(self) -> None:
                 return None
@@ -846,6 +1255,35 @@ class ClientUnitTests(unittest.TestCase):
         )
         with self.assertRaises(MCPError):
             client._request("tools/list")
+
+    def test_rejected_cwd_does_not_create_a_transport(self) -> None:
+        client = MCPClient(
+            MCPServerConfig.from_settings(
+                "fake",
+                {"command": "x", "cwd": "../outside"},
+            ),
+            workspace=Path.cwd(),
+        )
+        with (
+            patch("minimalcode.mcp.client.create_transport") as created,
+            self.assertRaisesRegex(MCPError, "cwd was rejected"),
+        ):
+            client.start()
+        created.assert_not_called()
+        self.assertIsNone(client._transport)
+        self.assertEqual(client.state, "error")
+        self.assertIn("cwd was rejected", client.summary()["error"])
+
+    def test_handshake_sends_initialized_once(self) -> None:
+        client = MCPClient(
+            MCPServerConfig.from_settings("fake", {"command": "x"}),
+            workspace=Path.cwd(),
+        )
+
+        with patch.object(client, "_notify") as notify:
+            client._apply_handshake({"protocolVersion": "2025-06-18"})
+
+        notify.assert_called_once_with("notifications/initialized")
 
 
 if __name__ == "__main__":

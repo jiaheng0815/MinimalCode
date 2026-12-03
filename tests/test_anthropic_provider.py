@@ -35,6 +35,74 @@ def _anthropic_provider(
 
 
 class AnthropicProviderTests(unittest.TestCase):
+    @staticmethod
+    def _tool_use(call_id: str | None, name: str) -> dict[str, object]:
+        block: dict[str, object] = {
+            "type": "tool_use",
+            "name": name,
+            "input": {},
+        }
+        if call_id is not None:
+            block["id"] = call_id
+        return block
+
+    def test_duplicate_whitespace_and_generated_collision_ids_are_rejected(
+        self,
+    ) -> None:
+        cases = {
+            "duplicate": [
+                self._tool_use("toolu_dup", "read"),
+                self._tool_use("toolu_dup", "write"),
+            ],
+            "whitespace": [self._tool_use(" \t", "read")],
+            "generated_collision": [
+                self._tool_use(None, "read"),
+                self._tool_use("toolu_0", "write"),
+            ],
+        }
+        for stream in (False, True):
+            for case, blocks in cases.items():
+                with self.subTest(stream=stream, case=case):
+                    if stream:
+                        events: list[dict[str, object]] = [
+                            {
+                                "type": "content_block_start",
+                                "index": index,
+                                "content_block": block,
+                            }
+                            for index, block in enumerate(blocks)
+                        ]
+                        events.extend(
+                            [
+                                {
+                                    "type": "message_delta",
+                                    "delta": {"stop_reason": "tool_use"},
+                                },
+                                {"type": "message_stop"},
+                            ]
+                        )
+                        response = httpx2.Response(
+                            200,
+                            headers={"Content-Type": "text/event-stream"},
+                            content=_sse(events),
+                        )
+                    else:
+                        response = httpx2.Response(
+                            200,
+                            json={
+                                "type": "message",
+                                "content": blocks,
+                                "stop_reason": "tool_use",
+                            },
+                        )
+                    provider = _anthropic_provider(
+                        lambda request, response=response: response,
+                        stream=stream,
+                    )
+                    self.addCleanup(provider.close)
+                    with self.assertRaisesRegex(ProviderError, "empty|duplicate"):
+                        provider.stream_chat([{"role": "user", "content": "go"}])
+
     def test_payload_conversion_headers_and_non_stream_reply(self) -> None:
         seen: dict[str, object] = {}
 
