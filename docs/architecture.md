@@ -1,6 +1,6 @@
 # Architecture
 
-Applies to MinimalCode 1.12.0.
+Applies to MinimalCode 1.13.0.
 
 MinimalCode keeps one process and one HTTP connection pool per run. There is no daemon, UI framework, embedded database, or background service.
 
@@ -27,7 +27,7 @@ CLI
 | `httpclient.py` | Client construction, proxy policy for loopback targets, bounded connection retries |
 | `sandbox/` | Sandbox policy, path/network checks, pluggable backends, bounded execution, audit |
 | `shell.py` | Shell detection, command prefixing, sandbox delegation, UTF-8 normalization |
-| `prompt.py` | Concise default prompt, `AGENTS.md` discovery, marked summary block merge |
+| `prompt.py` | Execution-first default prompt, `AGENTS.md` discovery, marked summary block merge |
 | `provider/` | OpenAI Chat/Responses and Anthropic Messages payloads, HTTP retries, and SSE parsing |
 | `web.py` | Agent-default standalone Search/Fetch API client |
 | `vision.py` | Provider-backed `read_image`: base64 data URL inlining, content-based format sniffing, clipboard image input, output cap |
@@ -37,7 +37,7 @@ CLI
 | `clipboard.py` | Cross-platform clipboard image reader (PowerShell, osascript, wl-paste, xclip) |
 | `importer.py` | `import-pi`: Pi settings discovery, provider/model/context-window migration, optional API-key copy |
 | `tools/` | Tool schemas, workspace-bound file/search/process tools, and dispatch |
-| `computer_use/` | Windows GUI backend: Win32 window enumeration, SendInput, GDI screenshots, UI Automation snapshots |
+| `computer_use/` | Windows GUI backend: Win32 window enumeration, batched SendInput, optional GDI screenshots, persistent UI Automation worker |
 | `mcp/` | MCP client: JSON-RPC framing, stdio/HTTP/SSE transports, tool discovery, and the server manager |
 | `subagent.py` | Child `minimalcode -p` command construction, depth tracking |
 | `session.py` | Append-only JSONL history, conversation title event, project-scoped discovery, post-compaction rewrite |
@@ -82,23 +82,26 @@ same `tools.allow`, `--read-only`, and dispatch path as the built-in ones.
 `backend.py` defines the platform-neutral `WindowInfo`, `Rect`,
 `ElementReference`, and `ComputerObservation` records plus the backend protocol.
 `windows.py` enumerates safe top-level windows, captures the target through
-`PrintWindow`/GDI and encodes a PNG with only the standard library, converts
-screen-relative input through `SendInput`, and launches
-`windows_uia.ps1` for accessibility snapshots and UI Automation actions.
+`PrintWindow`/GDI and encodes a PNG with only the standard library when a
+screenshot is requested, converts screen-relative input through batched
+virtual-desktop `SendInput`, and keeps one `windows_uia.ps1` JSON-lines worker
+for accessibility snapshots and UI Automation actions.
 
-The PowerShell helper is a static packaged asset. Requests arrive as JSON on
-stdin; model text is never interpolated into a PowerShell command. It walks the
-Control View tree with depth/node caps, assigns stable indexes and runtime IDs,
-redacts password fields, and invokes Value/Invoke/SelectionItem/Toggle patterns.
-The Python backend applies the process denylist before any capture or input and
-rejects terminal, security, password-manager, overlay, login, ChatGPT, and
-Codex windows.
+The PowerShell helper is a static packaged asset. Requests arrive as JSON lines
+on stdin; model text is never interpolated into a PowerShell command. It walks
+the Control View tree with depth/node caps, assigns stable indexes and runtime
+IDs, retains the resulting element handles, redacts password fields, and invokes
+Value/Invoke/SelectionItem/Toggle patterns without rebuilding the tree for each
+action. The Python backend applies the process denylist before any capture or
+input and rejects terminal, security, password-manager, overlay, login, ChatGPT,
+and Codex windows.
 
 `tools/computer.py` creates one observation token per snapshot. Every mutating
 action consumes that exact token, executes one action, waits `settle_ms`, and
-captures a fresh screenshot plus UIA tree. Screenshot bytes go directly to the
-active provider's vision client; only the description, dimensions, hash, and
-accessibility state enter the tool result.
+refreshes the UIA tree. Action refreshes omit screenshots by default and can opt
+in with `screenshot: true` or `vision: true`. Screenshot bytes go directly to
+the active provider's vision client; only the description, dimensions, hash,
+and accessibility state enter the tool result.
 
 The web path has two sources and one switch. `deepseek.server_tools(config)`
 returns the Chatbot server-side tools the provider declares on the request
@@ -378,7 +381,7 @@ The 0.6 → 0.7 migration table is in [compatibility.md](compatibility.md).
 - All three HTTP clients are built by `httpclient.build_client`, so proxy rules and retry policy cannot drift between the protocol, web, and vision paths.
 - Loopback endpoints ignore environment proxies; an injected transport is never shadowed by proxy mounts.
 - Token estimates weight CJK and emoji characters at roughly one token each instead of `len / 4`, and estimated usage is marked as such.
-- Tool schemas are static; the system prompt is built once per agent rather than once per turn.
+- Tool schemas are static; the execution-first system prompt is built once per agent rather than once per turn.
 - Adjacent read-only tool calls share one bounded thread group, so a turn that reads several files pays one round of latency instead of one per call; the dispatcher, not the schema list, is the enforcement point for `tools.allow` and `--read-only`. The in-process regex fallback skips its `SIGALRM` guard off the main thread (it already did for subagent workers); when the backend can spawn argv children, `grep` uses the timeout-bounded child process instead.
 - `read` decodes strictly first, so a file that is valid UTF-8 is scanned once; only a non-UTF-8 range is read a second time to return the lossy content alongside a warning.
 - `rg` is used when available; a timeout-bounded Python fallback keeps commands working without it.

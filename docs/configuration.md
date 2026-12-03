@@ -1,6 +1,6 @@
 # Configuration reference
 
-Applies to MinimalCode 1.12.0.
+Applies to MinimalCode 1.13.0.
 
 The default configuration root is `~/.MinimalCode`. Override it with `MINIMALCODE_HOME` or `--home`.
 
@@ -150,7 +150,7 @@ model observation and input access to non-denied desktop applications.
 |---|---|---:|---|
 | `enabled` | boolean | `false` | Advertise and dispatch `computer` on Windows |
 | `vision` | boolean | `true` | Enable screenshot analysis; `observe` uses this default |
-| `settle_ms` | integer | `180` | Delay after an input action before re-observation; 0–5000 |
+| `settle_ms` | integer | `80` | Delay after an input action before re-observation; 0–5000 |
 | `observation_ttl_seconds` | integer | `60` | Maximum age of an `observation_id`; 1–3600 |
 | `max_depth` | integer | `10` | Maximum UI Automation tree depth; 1–30 |
 | `max_nodes` | integer | `1200` | Maximum accessibility elements per observation; 1–5000 |
@@ -159,25 +159,30 @@ model observation and input access to non-denied desktop applications.
 | `allowed_apps` | list | `[]` | Optional process-name allowlist, such as `["mspaint", "notepad"]` |
 
 Use `open_url` for a web page, then `list` and `observe`. An observation returns
-the UI Automation tree, focused element, selected text, screenshot metadata,
-and an `observation_id`. When `vision` is enabled, `observe` also sends the
-screenshot to the active provider and returns its visual description. Identical
-screenshot/question pairs reuse one of 16 in-memory descriptions.
+the UI Automation tree, focused element, selected text, and an
+`observation_id`. `observe` captures a screenshot by default; pass
+`screenshot: false` for an accessibility-only snapshot. When `vision` is
+enabled, `observe` also sends the screenshot to the active provider and returns
+its visual description. Identical screenshot/question pairs reuse one of 16
+in-memory descriptions.
 
-Click, type, key, scroll, drag, set-value, and activate actions consume exactly
-that observation and immediately capture a new one. Their automatic refresh is
-accessibility-only by default; pass `vision: true` on the action only when a
-new image description is worth the extra latency and cost. An observation
-expires after `observation_ttl_seconds`, and reusing a stale token or element
-index is rejected.
+Click, move, type, key, scroll, drag, set-value, and activate actions consume
+exactly that observation and immediately refresh the accessibility tree.
+That refresh omits screenshots by default, avoiding GDI capture and PNG
+encoding when the next step only needs elements or focus. Pass
+`screenshot: true` for a local screenshot without vision, or `vision: true`
+when a new image description is worth the extra latency and cost. An
+observation expires after `observation_ttl_seconds`, and reusing a stale token
+or element index is rejected.
 
 Coordinates are window-relative. Element actions prefer UI Automation patterns
 and fall back to the element bounds only when no action pattern exists. Typing
 requires a focused editable control and rejects control characters; use
 `Return`, `Tab`, or key chords for those inputs.
 
-The native backend uses Win32 `SendInput` and GDI screenshots plus Windows
-PowerShell UI Automation, so there is no new Python runtime dependency.
+The native backend uses single-batch virtual-desktop `SendInput`, GDI
+screenshots, and a persistent Windows PowerShell UI Automation worker that
+reuses observed element handles, so there is no new Python runtime dependency.
 Terminal and PowerShell windows, File Explorer, Windows security/privacy
 settings, password managers, overlays, the ChatGPT/Codex UI, and sign-in
 dialogs are always excluded. Windows/Meta keys and system escape chords are

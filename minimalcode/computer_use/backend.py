@@ -87,6 +87,7 @@ class ComputerBackend(Protocol):
         *,
         max_depth: int,
         max_nodes: int,
+        screenshot: bool = True,
     ) -> ComputerObservation: ...
 
     def activate(self, window_id: int) -> None: ...
@@ -114,6 +115,8 @@ class ComputerBackend(Protocol):
         click_count: int = 1,
         mouse_button: str = "left",
     ) -> None: ...
+
+    def move(self, window_id: int, x: int, y: int) -> None: ...
 
     def type_text(self, window_id: int, text: str) -> None: ...
 

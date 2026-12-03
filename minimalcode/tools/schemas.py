@@ -346,12 +346,12 @@ COMPUTER_SCHEMA: dict[str, Any] = {
             "window. Use action='open_url', then action='list' and "
             "action='observe'. Every input action must use the latest "
             "observation_id, performs one action, and returns a fresh observation. "
-            "Observe analyzes the screenshot with the configured vision model by "
-            "default. Input actions refresh accessibility only unless vision=true. "
-            "Never automate terminals, security or password-manager windows. Ask "
-            "the user before deleting data, submitting forms or messages, uploading "
-            "files, installing software, changing permissions, or other externally "
-            "visible actions."
+            "Observe captures a screenshot and uses the configured vision model by "
+            "default. Input actions refresh accessibility without a screenshot "
+            "unless screenshot=true or vision=true. Never automate terminals, "
+            "security or password-manager windows. Ask the user before deleting "
+            "data, submitting forms or messages, uploading files, installing "
+            "software, changing permissions, or other externally visible actions."
         ),
         "parameters": {
             "type": "object",
@@ -363,6 +363,7 @@ COMPUTER_SCHEMA: dict[str, Any] = {
                         "open_url",
                         "observe",
                         "activate",
+                        "move",
                         "click",
                         "type",
                         "key",
@@ -414,6 +415,13 @@ COMPUTER_SCHEMA: dict[str, Any] = {
                     "description": (
                         "Observe defaults to computer_use.vision; input-action "
                         "refresh defaults to false and can opt in per action"
+                    ),
+                },
+                "screenshot": {
+                    "type": ["boolean", "null"],
+                    "description": (
+                        "Observe defaults to true; action refresh defaults to false "
+                        "unless vision=true"
                     ),
                 },
                 "vision_prompt": {"type": ["string", "null"]},

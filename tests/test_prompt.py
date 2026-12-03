@@ -6,6 +6,7 @@ from pathlib import Path
 
 from minimalcode.config import load_settings
 from minimalcode.prompt import (
+    DEFAULT_SYSTEM_PROMPT,
     SUMMARY_END,
     SUMMARY_START,
     build_system_prompt,
@@ -15,6 +16,12 @@ from minimalcode.shell import detect_shell
 
 
 class PromptTests(unittest.TestCase):
+    def test_default_prompt_is_compact_and_execution_first(self) -> None:
+        self.assertLess(len(DEFAULT_SYSTEM_PROMPT), 2200)
+        self.assertIn("执行优先", DEFAULT_SYSTEM_PROMPT)
+        for personality in ("小甜妹", "亲切", "呀", "哦", "哈"):
+            self.assertNotIn(personality, DEFAULT_SYSTEM_PROMPT)
+
     def test_symlinked_instruction_outside_the_directory_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

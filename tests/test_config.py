@@ -425,6 +425,7 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(data["computer_use"]["enabled"])
             self.assertTrue(data["computer_use"]["vision"])
             self.assertEqual(data["computer_use"]["observation_ttl_seconds"], 60)
+            self.assertEqual(data["computer_use"]["settle_ms"], 80)
             data["computer_use"]["max_depth"] = 0
             path.write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaisesRegex(ConfigError, "computer_use.max_depth"):

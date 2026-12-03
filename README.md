@@ -4,7 +4,7 @@
 
 MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少启动开销、交互层级和上下文浪费，不提供炫技式 TUI。
 
-当前版本：`1.12.0`。运行时依赖只有 `httpx2`（`deepseek_web` 协议额外需要可选的 `wasmtime`），Python 3.11–3.13。
+当前版本：`1.13.0`。运行时依赖只有 `httpx2`（`deepseek_web` 协议额外需要可选的 `wasmtime`），Python 3.11–3.13。
 
 ## 目录
 
@@ -59,7 +59,7 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 - **搜索质量**：结果按 `rerank_score` 排序后去重，镜像页只保留分数最高的一份；`min_rerank_score` 可过滤低质结果；`web_search` 的 query 支持 `site:`、`-site:`、`-词`、`"精确短语"`、`lang:zh,en`、`after:`、`before:` 等搜索语法。
 - **文件与语音**（DeepSeek 工具 API）：`ocr` 逐页识别 PDF / Word / PowerPoint / 图片；`transcribe` 把音频转写成文字（语音输入）；`speech` 把文本合成为音频写入工作区（语音输出）；`/attach` 上传文档拿 `file_id`，随下一条消息交给模型按原始版式阅读（含文档里的图）；`/listen` 转写后直接作为消息发送，`/say` 朗读指定文本或上一条回答。图像、OCR、语音与网页四个客户端共用一套代理与重试策略。这些接口按页 / 按音频秒 / 按字符计费，所以**不做自动重试**，超限文件在离开本机前就被拒绝。
 - **图像理解**：`read_image` 交给供应商 `vision` 配置指向的任意 OpenAI 兼容端点，格式按文件内容判断（JPEG / PNG / GIF / WebP）；交互模式下空回车可以直接读取剪贴板里的图片。详见[图像理解](#图像理解)。
-- **Computer Use**：Windows 下可选择观察并控制已打开的应用窗口。每次观察同时获取实时截图、UI Automation 无障碍树、焦点和选区，截图交给当前 `vision` 模型识别；元素点击、坐标点击、Unicode 文本、快捷键、滚动、拖拽和控件赋值都使用一次性观察令牌，动作后自动重新观察。默认关闭。
+- **Computer Use**：Windows 下可选择观察并控制已打开的应用窗口。UIA 使用持久工作进程并复用元素句柄；鼠标移动/点击/滚轮使用单批绝对坐标事件，Unicode 文本和快捷键批量发送。动作后默认只刷新无障碍状态，截图与视觉识别按需开启。默认关闭。
 
 ### 会话与上下文
 
@@ -67,7 +67,7 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 - **上下文管理**：接近上限时自动压缩较早消息，也可手动 `/compact`；`/summary` 让模型把当前会话总结成仓库笔记写入工作区 `AGENTS.md`，已存在时只更新标记块，其余内容不动。
 - **推理进入上下文**：推理内容在终端按 `h6` 样式显示，不进入 `--json`。工具循环里它必须回传：Chat 把本轮的 `reasoning_content` 存到带 `tool_calls` 的助手消息上并在下一次请求原样发出（DeepSeek 的要求，缺了它思考模型会重复或推翻自己的计划），Anthropic Messages 回传带 `signature` 的 thinking 块。已经结束的回答不保留，避免把上一轮的推理塞进新请求。
 - **会话标题与元信息**：DeepSeek 预设开启 `session_title` 后，会话的第一次请求会让供应商顺带生成一个短标题，写入独立的 `title` 事件，`minimalcode sessions` 会显示它；`reminder` 配置让每个用户回合前带上一条 `latest_reminder`（日期、星期、所在地、平台、语言），星期按该语言自身写法输出。`safety_check.level: high` 打开服务端内容风控，拒答会被当作回合提前结束上报。
-- **规则文件**：读取全局和项目级 `AGENTS.md` / `CLAUDE.md`，每次运行开始前重新读取（文件不存在则跳过）；可用 `SYSTEM.md` 替换默认系统提示词。
+- **规则文件**：读取全局和项目级 `AGENTS.md` / `CLAUDE.md`，每次运行开始前重新读取（文件不存在则跳过）。默认系统提示词只包含执行循环、工具选择、验证和安全规则，不含人格化内容；可用 `SYSTEM.md` 完全替换。
 
 ### 界面与可观测性
 
@@ -250,7 +250,7 @@ JSON 输出字段：
 | `transcribe` | 把 16 位 PCM WAV 或 Ogg Opus 音频转写成文字 | `path` |
 | `speech` | 把文本合成为音频并写入工作区 | `text`、`path`、`voice_id` |
 | `read_image` | 读取本地图片并交给配置的 OpenAI 兼容视觉端点，返回描述或对 `prompt` 的回答 | `path`、`prompt` |
-| `computer` | 观察或控制 Windows GUI；组合截图视觉识别与 UIA 无障碍树，支持点击、输入、快捷键、滚动、拖拽和赋值 | `action`、`window_id`、`observation_id`、`element_index`、`x`、`y`、`text`、`key` |
+| `computer` | 观察或控制 Windows GUI；组合按需截图视觉识别与持久 UIA，支持移动、点击、输入、快捷键、滚动、拖拽和赋值 | `action`、`window_id`、`observation_id`、`element_index`、`x`、`y`、`text`、`key`、`screenshot`、`vision` |
 | `subagent` | 在子 shell 中启动一个新的 `minimalcode`，只返回它的最终答复 | `task`、`cwd`、`timeout`、`max_turns` |
 
 联网默认走 Agent 路径：DeepSeek 预设带完整的 `web_tools` 块并设 `enabled: true`，因此 `web_search` / `web_fetch` 会出现在函数工具列表中。独立 Search/Fetch API 按成功请求计费，具体价格以 DeepSeek 定价页为准；启用它时即使旧配置还写着 `server_tools.enabled: true`，服务端工具也不会覆盖本地工具。要显式使用服务端 Chatbot 工具，请关闭 `web_tools`。
@@ -328,7 +328,7 @@ Computer Use 是 Windows 原生 GUI 工具，默认关闭。启用后可以使�
   "computer_use": {
     "enabled": true,
     "vision": true,
-    "settle_ms": 180,
+    "settle_ms": 80,
     "observation_ttl_seconds": 60,
     "max_depth": 10,
     "max_nodes": 1200,
@@ -341,14 +341,14 @@ Computer Use 是 Windows 原生 GUI 工具，默认关闭。启用后可以使�
 
 工作流是严格的两步循环：
 
-1. `computer` 的 `open_url` 可以在默认浏览器打开 HTTP(S) 页面；`list` 列出可控制窗口，`observe` 用窗口 ID 获取窗口截图、UIA 无障碍树、焦点、选区和元素索引，并返回一次性 `observation_id`。`observe` 默认使用 `computer_use.vision`：启用时截图直接交给当前供应商的 `vision` 模型识别，不把 base64 图片放进文本上下文；相同截图和问题会复用最多 16 条内存缓存。
-2. `click`、`type`、`key`、`scroll`、`drag`、`set_value` 或 `activate` 必须携带最新 `observation_id`，一次只执行一个动作，完成后自动读取新的无障碍树并刷新截图元数据。动作后的自动刷新默认不调用视觉模型；需要新图片描述时在该动作上显式传入 `vision: true`。令牌超过 `computer_use.observation_ttl_seconds`、元素陈旧或外部窗口变化时都必须重新观察。
+1. `computer` 的 `open_url` 可以在默认浏览器打开 HTTP(S) 页面；`list` 列出可控制窗口，`observe` 用窗口 ID 获取 UIA 无障碍树、焦点、选区和元素索引，并返回一次性 `observation_id`。`observe` 默认抓取截图并使用 `computer_use.vision`；只要无障碍数据时传 `screenshot: false`。截图不进入文本上下文，相同截图和问题的成功识别最多缓存 16 条。
+2. `click`、`move`、`type`、`key`、`scroll`、`drag`、`set_value` 或 `activate` 必须携带最新 `observation_id`，一次只执行一个动作，完成后刷新无障碍树。动作后的刷新默认不截图、不调用视觉模型；需要本地截图时传 `screenshot: true`，需要新图片描述时传 `vision: true`。令牌超过 `computer_use.observation_ttl_seconds`、元素陈旧或外部窗口变化时都必须重新观察。
 
 坐标是相对目标窗口左上角的像素。优先按无障碍树中的 `element_index` 调用 UI Automation 模式；没有可用模式时才回退到元素中心坐标。文本输入要求先点击编辑控件并观察焦点，`type` 只接受普通文本，换行、Tab 等控制键用 `key`。
 
 安全限制固定生效：终端、PowerShell、命令提示符、Windows 安全中心、文件资源管理器、密码管理器、屏幕覆盖层和登录/凭据窗口不会出现在目标列表中；Windows/Meta 键、`Alt+F4`、`Ctrl+Shift+Esc`、`Ctrl+Alt+Delete` 会被拒绝。删除、提交表单或消息、上传文件、安装软件、修改权限等外部可见动作仍需用户明确确认。`allowed_apps` 可以进一步把目标限制为进程名列表，例如 `["mspaint", "notepad"]`。
 
-Computer Use 不引入新的 Python 运行时依赖：窗口和输入由 Win32 `SendInput`/GDI，无障碍树由系统 PowerShell 的 UI Automation 客户端完成。非 Windows 平台即使误开配置也会在启动工具运行时明确报错。
+Computer Use 不引入新的 Python 运行时依赖：窗口和输入由 Win32 `SendInput`/GDI，无障碍树由系统 PowerShell 的持久 UI Automation 工作进程完成。元素操作复用同一次观察得到的句柄，不再为每个动作重启 PowerShell 或重建整棵树。非 Windows 平台即使误开配置也会在启动工具运行时明确报错。
 
 `computer_use.vision: true` 会让 `observe` 把目标窗口截图发送给当前供应商的 `vision` 模型，其中可能包含屏幕上的私人信息；如果只想本地读取无障碍树，设为 `false`，或用 `allowed_apps` 限制可观察的应用。输入动作默认只刷新无障碍信息，只有显式 `vision: true` 才会增加一次视觉请求。
 
@@ -812,6 +812,7 @@ minimalcode/
 
 | 版本 | 升级时留意 |
 |---|---|
+| 1.13.0 | 默认提示词改为纯执行契约；Computer Use 动作刷新默认不截图，`settle_ms` 默认改为 80 ms，并新增 `move` 与 `screenshot`。显式写出的旧配置继续生效。 |
 | 1.12.0 | 新增默认关闭的 Windows `computer` 工具；只有显式开启 `computer_use.enabled` 才会出现。现有配置与会话无需迁移。 |
 | 1.11.3 | 纯可靠性修复：网页输入框的修饰键、坏 JSON / 坏会话的容错、网页端切换失败回滚。直接升级。 |
 | 1.11.2 | 修复 1.11.1 的多行输入回归：`Ctrl+Enter` 与多行粘贴恢复，普通 `Enter` 仍然提交。 |

@@ -1250,12 +1250,16 @@ class Agent:
 
     def new_session(self, session: Session, tool_runtime: ToolRuntime) -> None:
         """Start a fresh conversation while keeping the active provider."""
+        old_tools = self.tools
         schemas = self._tool_schemas(tool_runtime)
         # Clawd tracks one session id per card, so the old card is retired
         # before the new id starts reporting.
         self._clawd.session_end()
         self.session = session
         self.tools = tool_runtime
+        close_computer = getattr(old_tools, "close_computer", None)
+        if old_tools is not tool_runtime and callable(close_computer):
+            close_computer()
         self.tool_schemas = schemas
         self.last_prompt_tokens = 0
         self._prompt_session_count = 0
@@ -1268,6 +1272,9 @@ class Agent:
 
     def close(self) -> None:
         """Retire this session's Clawd card and stop the reporter thread."""
+        close_computer = getattr(self.tools, "close_computer", None)
+        if callable(close_computer):
+            close_computer()
         self._clawd.shutdown()
 
     def switch_runtime(
@@ -1288,8 +1295,12 @@ class Agent:
             # Same hook ``__init__`` installs: a retry notice is also a Clawd
             # bubble, and a switched provider must not silently drop that.
             provider.notify = self._provider_notice
+        old_tools = self.tools
         self.provider = provider
         self.tools = tool_runtime
+        close_computer = getattr(old_tools, "close_computer", None)
+        if old_tools is not tool_runtime and callable(close_computer):
+            close_computer()
         self.tool_schemas = schemas
         self.last_prompt_tokens = 0
         self._prompt_session_count = 0

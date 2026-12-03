@@ -26,6 +26,7 @@ _ACTIONS = frozenset(
         "open_url",
         "observe",
         "activate",
+        "move",
         "click",
         "type",
         "key",
@@ -72,7 +73,7 @@ class ComputerToolsMixin:
     def _load_computer_state(self) -> None:
         settings = self.settings
         self.computer_vision = bool(settings.get("computer_use.vision", True))
-        self.computer_settle_ms = int(settings.get("computer_use.settle_ms", 180))
+        self.computer_settle_ms = int(settings.get("computer_use.settle_ms", 80))
         self.computer_observation_ttl = float(
             settings.get("computer_use.observation_ttl_seconds", 60)
         )
@@ -103,6 +104,14 @@ class ComputerToolsMixin:
             raise ToolError("computer use is available on Windows only")
         return self.computer_backend
 
+    def close_computer(self) -> None:
+        """Stop the persistent accessibility worker, if one was started."""
+        backend = self.computer_backend
+        self.computer_backend = None
+        close = getattr(backend, "close", None)
+        if callable(close):
+            close()
+
     def _computer_window(self, window_id: int) -> WindowInfo:
         backend = self._native_computer()
         info = backend.get_window(window_id)
@@ -117,6 +126,7 @@ class ComputerToolsMixin:
         *,
         vision: bool,
         vision_prompt: str | None,
+        screenshot: bool,
     ) -> dict[str, Any]:
         backend = self._native_computer()
         self._computer_window(window_id)
@@ -124,6 +134,7 @@ class ComputerToolsMixin:
             window_id,
             max_depth=self.computer_max_depth,
             max_nodes=self.computer_max_nodes,
+            screenshot=screenshot,
         )
         token = secrets.token_urlsafe(12)
         result = self._observation_result(token, state)
@@ -150,14 +161,9 @@ class ComputerToolsMixin:
         tree = state.tree
         if len(tree) > self.computer_max_tree_chars:
             tree = tree[: self.computer_max_tree_chars] + "\n<tree truncated>"
-        return {
+        result: dict[str, Any] = {
             "observation_id": token,
             "window": state.window.as_dict(),
-            "screenshot": {
-                "width": state.screenshot_width,
-                "height": state.screenshot_height,
-                "sha256": hashlib.sha256(state.screenshot).hexdigest()[:16],
-            },
             "accessibility": {
                 "tree": tree,
                 "focused_element": state.focused_element,
@@ -166,6 +172,13 @@ class ComputerToolsMixin:
                 "truncated": state.tree_truncated or tree.endswith("<tree truncated>"),
             },
         }
+        if state.screenshot:
+            result["screenshot"] = {
+                "width": state.screenshot_width,
+                "height": state.screenshot_height,
+                "sha256": hashlib.sha256(state.screenshot).hexdigest()[:16],
+            }
+        return result
 
     def _describe_computer_screenshot(
         self,
@@ -236,6 +249,7 @@ class ComputerToolsMixin:
         *,
         vision: bool,
         vision_prompt: str | None,
+        screenshot: bool,
         applied: bool,
     ) -> dict[str, Any]:
         time.sleep(max(0, self.computer_settle_ms) / 1000)
@@ -244,6 +258,7 @@ class ComputerToolsMixin:
                 state.window.id,
                 vision=vision,
                 vision_prompt=vision_prompt,
+                screenshot=screenshot,
             )
         except Exception as exc:  # noqa: BLE001 - the action may have completed
             return {
@@ -290,6 +305,7 @@ class ComputerToolsMixin:
         to_y: int | None = None,
         vision: bool | None = None,
         vision_prompt: str | None = None,
+        screenshot: bool | None = None,
         url: str | None = None,
     ) -> dict[str, Any]:
         """Observe or control a Windows application window."""
@@ -334,11 +350,10 @@ class ComputerToolsMixin:
             if parsed.username is not None or parsed.password is not None:
                 raise ToolError("open_url refuses URLs containing credentials")
             backend.open_url(parsed.geturl())
-            deadline = time.monotonic() + 8.0
+            deadline = time.monotonic() + 5.0
             windows: list[WindowInfo] = []
             ready = False
-            while time.monotonic() < deadline:
-                time.sleep(0.25)
+            while True:
                 windows = backend.list_windows()
                 if any(
                     item.app.casefold().removesuffix(".exe") in _BROWSER_APPS
@@ -346,6 +361,9 @@ class ComputerToolsMixin:
                 ):
                     ready = True
                     break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
             if self.computer_allowed_apps:
                 windows = [
                     item
@@ -362,11 +380,20 @@ class ComputerToolsMixin:
             }
         if action == "observe":
             window_id = self._require_int(window_id, "window_id")
+            should_describe = (
+                bool(self.computer_vision if vision is None else vision)
+                and self.computer_vision
+            )
+            should_capture = True if screenshot is None else screenshot
+            if screenshot is False and vision is None:
+                should_describe = False
+            should_capture = should_capture or should_describe
             return {
                 "observation": self._new_observation(
                     window_id,
-                    vision=bool(self.computer_vision if vision is None else vision),
+                    vision=should_describe,
                     vision_prompt=vision_prompt,
+                    screenshot=should_capture,
                 )
             }
 
@@ -376,14 +403,20 @@ class ComputerToolsMixin:
             if window_id is not None
             else None,
         )
-        self._computer_window(state.window.id)
         # Input actions already return a fresh accessibility tree. A vision
         # request is opt-in per action because it is both slower and billed.
-        should_describe = bool(vision)
+        should_describe = bool(vision) and self.computer_vision
+        should_capture = should_describe or screenshot is True
         applied = True
 
         if action == "activate":
             backend.activate(state.window.id)
+        elif action == "move":
+            if x is None or y is None:
+                raise ToolError("move requires both x and y")
+            move_x = self._require_int(x, "x")
+            move_y = self._require_int(y, "y")
+            backend.move(state.window.id, move_x, move_y)
         elif action == "click":
             if element_index is not None and (x is not None or y is not None):
                 raise ToolError("click accepts element_index or x/y, not both")
@@ -517,5 +550,6 @@ class ComputerToolsMixin:
             state,
             vision=should_describe,
             vision_prompt=vision_prompt,
+            screenshot=should_capture,
             applied=applied,
         )

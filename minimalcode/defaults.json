@@ -22,7 +22,7 @@
   "computer_use": {
     "enabled": false,
     "vision": true,
-    "settle_ms": 180,
+    "settle_ms": 80,
     "observation_ttl_seconds": 60,
     "max_depth": 10,
     "max_nodes": 1200,

@@ -1,6 +1,6 @@
 # Compatibility and migration
 
-Applies to MinimalCode 1.12.0.
+Applies to MinimalCode 1.13.0.
 
 The public API of a package is the set of names in its `__all__`. Everything
 else is internal and may move between releases.
@@ -11,10 +11,11 @@ promise; the per-version sections below record anything that moved), and the
 0.6 → 0.7 migration still describes the current public surface
 (`minimalcode.httpclient`, `minimalcode.clipboard`, `minimalcode.mcp`,
 `minimalcode.media`, `minimalcode.webui`, and `minimalcode.computer_use` are
-new modules, not renamed ones). Every change is additive: new tools join
-`tools.allow` (and the read-only set only when safe), every new settings block
-is optional, and a `settings.json` written for
-1.6.0 keeps working unchanged. The 1.8.0 web UI drives the same agent and the
+new modules, not renamed ones). Existing names remain valid: new tools join
+`tools.allow` (and the read-only set only when safe), new settings blocks are
+optional, and a `settings.json` written for 1.6.0 keeps loading. Effective
+defaults that changed are listed below so an explicitly configured value can
+preserve the older behavior. The 1.8.0 web UI drives the same agent and the
 same JSONL files, so a conversation started in the browser is the file
 `--continue` resumes in the terminal.
 
@@ -26,6 +27,7 @@ keys. Each version links to its own section.
 
 | Version | Kind | What it means when upgrading |
 |---|---|---|
+| [1.13.0](#what-1130-changed) | added, changed | Execution-first prompt; faster persistent Computer Use worker; lightweight action refreshes; `move` and `screenshot` arguments. |
 | [1.12.0](#what-1120-added) | added | Windows Computer Use: the opt-in `computer` tool, `computer_use` package, screenshot vision recognition, UI Automation observation, and simulated input. |
 | [1.11.3](#what-1113-fixed) | fixed | Hardening only: malformed input, protocol replay, web-runtime switching, modified-Enter handling. |
 | [1.11.2](#what-1112-fixed) | fixed | The multiline input regression from 1.11.1: `LF` and modified Enter insert a newline, plain `Enter` submits, a paste stays whole. |
@@ -40,11 +42,28 @@ keys. Each version links to its own section.
 | [1.6.0](#what-160-added) | added | `mcp.servers`. No `mcp` block, no child process. |
 | 1.0 – 1.5.4 | added, fixed | Additive or defect-fix releases; no configuration change is required. |
 
-Three keys changed their effective default without changing their name:
+Four keys changed their effective default without changing their name:
 `server_tools.enabled` and `web_tools.enabled` in 1.9.0 (flipped back in
-1.11.1), and `providers.<name>.thinking` in 1.11.0. A file that explicitly
-wrote the old value keeps it: nothing is rewritten on the user's behalf, and no
-`init` or `config` command repairs a stale block.
+1.11.1), `providers.<name>.thinking` in 1.11.0, and
+`computer_use.settle_ms` in 1.13.0. A file that explicitly wrote the old value
+keeps it: nothing is rewritten on the user's behalf, and no `init` or `config`
+command repairs a stale block.
+
+## What 1.13.0 changed
+
+- The bundled system prompt is execution-first and no longer contains a
+  personality or conversational persona. Custom `SYSTEM.md` files still
+  replace it unchanged.
+- `computer_use.settle_ms` now defaults to 80 ms instead of 180 ms. An explicit
+  value is preserved.
+- Computer Use action refreshes omit screenshots by default. Pass
+  `screenshot: true` for a local screenshot without vision, or `vision: true`
+  for screenshot analysis.
+- `computer` adds `move` for pointer movement and hover. All existing actions
+  remain available.
+- The Windows UIA helper is a persistent JSON-lines worker and caches observed
+  element handles, so element operations no longer start PowerShell and rebuild
+  the tree for every request.
 
 ## What 1.12.0 added
 

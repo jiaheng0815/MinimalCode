@@ -6,13 +6,17 @@ import contextlib
 import ctypes
 import json
 import os
+import queue
 import shutil
 import struct
 import subprocess
+import threading
 import time
 import unicodedata
 import zlib
+from collections import deque
 from ctypes import wintypes
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 
@@ -30,13 +34,20 @@ _PW_RENDERFULLCONTENT = 2
 _SRCCOPY = 0x00CC0020
 _BI_RGB = 0
 _DIB_RGB_COLORS = 0
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
 
+_MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
 _MOUSEEVENTF_RIGHTDOWN = 0x0008
 _MOUSEEVENTF_RIGHTUP = 0x0010
 _MOUSEEVENTF_MIDDLEDOWN = 0x0020
 _MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
 _MOUSEEVENTF_WHEEL = 0x0800
 _MOUSEEVENTF_HWHEEL = 0x1000
 _INPUT_MOUSE = 0
@@ -237,8 +248,14 @@ class WindowsComputerBackend:
         self._enable_dpi_awareness()
         self._powershell = self._find_powershell()
         self._uia_script = resources.files(__package__).joinpath("windows_uia.ps1")
+        self._uia_process: subprocess.Popen[str] | None = None
+        self._uia_output: queue.Queue[str | None] | None = None
+        self._uia_stderr: deque[str] = deque(maxlen=64)
+        self._uia_lock = threading.Lock()
 
     def _configure_signatures(self) -> None:
+        self._user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        self._user32.GetSystemMetrics.restype = ctypes.c_int
         self._user32.IsWindowVisible.argtypes = [wintypes.HWND]
         self._user32.IsWindowVisible.restype = wintypes.BOOL
         self._user32.EnumWindows.argtypes = [
@@ -290,8 +307,6 @@ class WindowsComputerBackend:
         self._user32.BringWindowToTop.restype = wintypes.BOOL
         self._user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
         self._user32.SwitchToThisWindow.restype = None
-        self._user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-        self._user32.SetCursorPos.restype = wintypes.BOOL
         self._user32.SendInput.argtypes = [
             wintypes.UINT,
             ctypes.POINTER(_INPUT),
@@ -538,12 +553,16 @@ class WindowsComputerBackend:
             raise ToolError(
                 f"could not open URL in the default browser: {exc}"
             ) from exc
-        time.sleep(0.5)
 
     def activate(self, window_id: int) -> None:
-        info = self._require_window(window_id)
+        self._activate_info(self._require_window(window_id))
+
+    def _activate_info(self, info: WindowInfo) -> None:
+        window_id = info.id
         if self._user32.IsIconic(window_id):
             self._user32.ShowWindow(window_id, 9)
+        if self._user32.GetForegroundWindow() == window_id:
+            return
         target_thread = self._user32.GetWindowThreadProcessId(window_id, None)
         foreground = self._user32.GetForegroundWindow()
         foreground_thread = (
@@ -586,7 +605,6 @@ class WindowsComputerBackend:
                 )
         if self._user32.GetForegroundWindow() != window_id:
             raise ToolError(f"could not activate window {info.title!r}")
-        time.sleep(0.08)
 
     def observe(
         self,
@@ -594,11 +612,16 @@ class WindowsComputerBackend:
         *,
         max_depth: int,
         max_nodes: int,
+        screenshot: bool = True,
     ) -> ComputerObservation:
         info = self._require_window(window_id)
         if self._user32.IsIconic(window_id):
             raise ToolError("restore the target window before observing it")
-        screenshot, width, height = self._capture_window(info)
+        image = b""
+        width = info.bounds.width
+        height = info.bounds.height
+        if screenshot:
+            image, width, height = self._capture_window(info)
         tree = self._uia(
             "observe",
             window_id,
@@ -638,7 +661,7 @@ class WindowsComputerBackend:
             )
         return ComputerObservation(
             window=info,
-            screenshot=screenshot,
+            screenshot=image,
             screenshot_width=width,
             screenshot_height=height,
             tree=str(tree.get("tree") or ""),
@@ -780,43 +803,148 @@ class WindowsComputerBackend:
         if value is not None:
             request["value"] = value
         request["click_count"] = click_count
-        script = str(self._uia_script)
-        try:
-            completed = subprocess.run(
-                [
-                    self._powershell,
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Sta",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    script,
-                ],
-                input=json.dumps(request, ensure_ascii=False),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ToolError(f"Windows UI Automation failed: {exc}") from exc
-        stdout = completed.stdout.strip()
-        if completed.returncode != 0:
-            detail = (completed.stderr or stdout).strip()[-800:]
-            raise ToolError(f"Windows UI Automation failed: {detail}")
+        with self._uia_lock:
+            process = self._uia_process
+            if process is None or process.poll() is not None:
+                self._stop_uia_worker()
+                process = self._start_uia_worker()
+            output = self._uia_output
+            if process.stdin is None or output is None:
+                self._stop_uia_worker()
+                raise ToolError("Windows UI Automation worker did not start")
+            try:
+                process.stdin.write(
+                    json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+                    + "\n"
+                )
+                process.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                detail = self._uia_worker_error()
+                self._stop_uia_worker()
+                raise ToolError(
+                    f"Windows UI Automation worker failed: {detail or exc}"
+                ) from exc
+            try:
+                stdout = output.get(timeout=20)
+            except queue.Empty as exc:
+                self._stop_uia_worker()
+                raise ToolError(
+                    "Windows UI Automation timed out; observe before retrying"
+                ) from exc
+            if stdout is None:
+                detail = self._uia_worker_error()
+                self._stop_uia_worker()
+                raise ToolError(
+                    f"Windows UI Automation worker stopped: {detail or 'no output'}"
+                )
         try:
             payload = json.loads(stdout)
         except (ValueError, RecursionError) as exc:
+            self._stop_uia_worker()
             raise ToolError("Windows UI Automation returned invalid JSON") from exc
         if not isinstance(payload, dict) or not payload.get("ok"):
             detail = payload.get("error") if isinstance(payload, dict) else payload
             raise ToolError(f"Windows UI Automation failed: {detail}")
         return payload
+
+    def _start_uia_worker(self) -> subprocess.Popen[str]:
+        command = [
+            self._powershell,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Sta",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(self._uia_script),
+            "-Worker",
+        ]
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            raise ToolError(f"Windows UI Automation failed to start: {exc}") from exc
+        output: queue.Queue[str | None] = queue.Queue()
+        stderr: deque[str] = deque(maxlen=64)
+        self._uia_process = process
+        self._uia_output = output
+        self._uia_stderr = stderr
+
+        def read_stdout() -> None:
+            try:
+                try:
+                    if process.stdout is not None:
+                        for line in process.stdout:
+                            output.put(line)
+                except (OSError, ValueError):
+                    pass
+            finally:
+                output.put(None)
+
+        def read_stderr() -> None:
+            try:
+                if process.stderr is not None:
+                    for line in process.stderr:
+                        stderr.append(line.rstrip())
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(
+            target=read_stdout,
+            name="minimalcode-uia-output",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=read_stderr,
+            name="minimalcode-uia-error",
+            daemon=True,
+        ).start()
+        return process
+
+    def _uia_worker_error(self) -> str:
+        return "\n".join(self._uia_stderr)[-800:]
+
+    def _stop_uia_worker(self) -> None:
+        process = self._uia_process
+        self._uia_process = None
+        self._uia_output = None
+        if process is None:
+            return
+        with contextlib.suppress(BrokenPipeError, OSError):
+            if process.stdin is not None:
+                process.stdin.close()
+        try:
+            if process.poll() is None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=0.2)
+            if process.poll() is None:
+                with contextlib.suppress(OSError):
+                    process.terminate()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=0.2)
+            if process.poll() is None:
+                with contextlib.suppress(OSError):
+                    process.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=0.2)
+        finally:
+            for stream in (process.stdout, process.stderr):
+                with contextlib.suppress(OSError):
+                    if stream is not None:
+                        stream.close()
+
+    def close(self) -> None:
+        self._stop_uia_worker()
 
     def invoke_element(
         self,
@@ -826,7 +954,7 @@ class WindowsComputerBackend:
         set_value: str | None = None,
     ) -> tuple[str, Rect | None]:
         info = self._require_window(window_id)
-        self.activate(window_id)
+        self._activate_info(info)
         payload = self._uia(
             "set_value" if set_value is not None else "invoke",
             window_id,
@@ -876,10 +1004,12 @@ class WindowsComputerBackend:
         mouse_button: str = "left",
     ) -> None:
         info = self._require_window(window_id)
-        self.activate(window_id)
-        screen_x, screen_y = self._point(info, x, y)
-        if not self._user32.SetCursorPos(screen_x, screen_y):
-            raise ToolError("Windows could not move the mouse cursor")
+        if (
+            isinstance(click_count, bool)
+            or not isinstance(click_count, int)
+            or not 1 <= click_count <= 3
+        ):
+            raise ToolError("click_count must be an integer from 1 to 3")
         buttons = {
             "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
             "l": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
@@ -888,23 +1018,34 @@ class WindowsComputerBackend:
             "middle": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
             "m": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
         }
+        if not isinstance(mouse_button, str):
+            raise ToolError("mouse_button must be left, right, or middle")
         chosen = buttons.get(mouse_button.casefold())
         if chosen is None:
             raise ToolError("mouse_button must be left, right, or middle")
+        screen_x, screen_y = self._point(info, x, y)
+        self._activate_info(info)
+        inputs = [self._absolute_mouse_input(screen_x, screen_y)]
         for _ in range(click_count):
-            self._send_mouse(chosen[0], 0)
-            self._send_mouse(chosen[1], 0)
-            time.sleep(0.04)
+            inputs.append(self._mouse_input(chosen[0], 0))
+            inputs.append(self._mouse_input(chosen[1], 0))
+        self._send_inputs(inputs)
+
+    def move(self, window_id: int, x: int, y: int) -> None:
+        info = self._require_window(window_id)
+        screen_x, screen_y = self._point(info, x, y)
+        self._activate_info(info)
+        self._send_inputs([self._absolute_mouse_input(screen_x, screen_y)])
 
     def type_text(self, window_id: int, text: str) -> None:
-        self._require_window(window_id)
+        info = self._require_window(window_id)
         if not isinstance(text, str) or not text:
             raise ToolError("text must be a non-empty string")
         if any(unicodedata.category(char) in {"Cc", "Cs"} for char in text):
             raise ToolError("text cannot contain control characters; use key")
         if len(text.encode("utf-8")) > 20_000:
             raise ToolError("text exceeds the 20000-byte computer-use limit")
-        self.activate(window_id)
+        self._activate_info(info)
         encoded = text.encode("utf-16-le", errors="surrogatepass")
         inputs: list[_INPUT] = []
         for offset in range(0, len(encoded), 2):
@@ -914,9 +1055,9 @@ class WindowsComputerBackend:
         self._send_inputs(inputs)
 
     def press_key(self, window_id: int, key: str) -> None:
-        self._require_window(window_id)
+        info = self._require_window(window_id)
         modifiers, main = self._parse_key(key)
-        self.activate(window_id)
+        self._activate_info(info)
         inputs = [self._virtual_input(code, up=False) for _, code in modifiers]
         inputs.append(self._virtual_input(main, up=False))
         inputs.append(self._virtual_input(main, up=True))
@@ -934,14 +1075,14 @@ class WindowsComputerBackend:
         scroll_y: int,
     ) -> None:
         info = self._require_window(window_id)
-        self.activate(window_id)
         screen_x, screen_y = self._point(info, x, y)
-        if not self._user32.SetCursorPos(screen_x, screen_y):
-            raise ToolError("Windows could not move the mouse cursor")
+        self._activate_info(info)
+        inputs = [self._absolute_mouse_input(screen_x, screen_y)]
         if scroll_y:
-            self._send_mouse(_MOUSEEVENTF_WHEEL, scroll_y * 120)
+            inputs.append(self._mouse_input(_MOUSEEVENTF_WHEEL, scroll_y * 120))
         if scroll_x:
-            self._send_mouse(_MOUSEEVENTF_HWHEEL, scroll_x * 120)
+            inputs.append(self._mouse_input(_MOUSEEVENTF_HWHEEL, scroll_x * 120))
+        self._send_inputs(inputs)
 
     def drag(
         self,
@@ -952,21 +1093,29 @@ class WindowsComputerBackend:
         to_y: int,
     ) -> None:
         info = self._require_window(window_id)
-        self.activate(window_id)
         start = self._point(info, from_x, from_y)
         end = self._point(info, to_x, to_y)
-        if not self._user32.SetCursorPos(*start):
-            raise ToolError("Windows could not move the mouse cursor")
-        self._send_mouse(_MOUSEEVENTF_LEFTDOWN, 0)
+        self._activate_info(info)
+        self._send_inputs(
+            [
+                self._absolute_mouse_input(*start),
+                self._mouse_input(_MOUSEEVENTF_LEFTDOWN, 0),
+            ]
+        )
         try:
-            steps = 12
+            distance = max(abs(end[0] - start[0]), abs(end[1] - start[1]))
+            steps = max(4, min(24, round(distance / 80) + 1))
+            movements: list[_INPUT] = []
             for index in range(1, steps + 1):
                 x = round(start[0] + (end[0] - start[0]) * index / steps)
                 y = round(start[1] + (end[1] - start[1]) * index / steps)
-                self._user32.SetCursorPos(x, y)
-                time.sleep(0.012)
-        finally:
-            self._send_mouse(_MOUSEEVENTF_LEFTUP, 0)
+                movements.append(self._absolute_mouse_input(x, y))
+            movements.append(self._mouse_input(_MOUSEEVENTF_LEFTUP, 0))
+            self._send_inputs(movements)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self._send_inputs([self._mouse_input(_MOUSEEVENTF_LEFTUP, 0)])
+            raise
 
     @staticmethod
     def _point(info: WindowInfo, x: int, y: int) -> tuple[int, int]:
@@ -981,7 +1130,9 @@ class WindowsComputerBackend:
             raise ToolError("coordinate is outside the target window")
         return info.bounds.x + x, info.bounds.y + y
 
-    def _parse_key(self, key: str) -> tuple[list[tuple[str, int]], int]:
+    @staticmethod
+    @lru_cache(maxsize=128)
+    def _parse_key(key: str) -> tuple[list[tuple[str, int]], int]:
         if not isinstance(key, str) or not key.strip():
             raise ToolError("key must be a non-empty chord")
         parts = [part.strip() for part in key.split("+") if part.strip()]
@@ -1040,10 +1191,40 @@ class WindowsComputerBackend:
         data.ki = _KEYBDINPUT(code, 0, flags, 0, 0)
         return _INPUT(type=_INPUT_KEYBOARD, data=data)
 
-    def _send_mouse(self, flags: int, data: int) -> None:
+    @staticmethod
+    def _mouse_input(
+        flags: int,
+        data: int,
+        dx: int = 0,
+        dy: int = 0,
+    ) -> _INPUT:
         mouse = _INPUTUNION()
-        mouse.mi = _MOUSEINPUT(0, 0, wintypes.DWORD(data & 0xFFFFFFFF), flags, 0, 0)
-        self._send_inputs([_INPUT(type=_INPUT_MOUSE, data=mouse)])
+        mouse.mi = _MOUSEINPUT(
+            dx,
+            dy,
+            wintypes.DWORD(data & 0xFFFFFFFF),
+            flags,
+            0,
+            0,
+        )
+        return _INPUT(type=_INPUT_MOUSE, data=mouse)
+
+    def _absolute_mouse_input(self, x: int, y: int) -> _INPUT:
+        left = self._user32.GetSystemMetrics(_SM_XVIRTUALSCREEN)
+        top = self._user32.GetSystemMetrics(_SM_YVIRTUALSCREEN)
+        width = self._user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)
+        height = self._user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)
+        if width <= 1 or height <= 1:
+            raise ToolError("Windows returned invalid virtual screen dimensions")
+        normalized_x = round((x - left) * 65535 / (width - 1))
+        normalized_y = round((y - top) * 65535 / (height - 1))
+        flags = _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK
+        return self._mouse_input(
+            flags,
+            0,
+            max(0, min(65535, normalized_x)),
+            max(0, min(65535, normalized_y)),
+        )
 
     def _send_inputs(self, inputs: list[_INPUT]) -> None:
         if not inputs:

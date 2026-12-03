@@ -40,6 +40,7 @@ class FakeComputerBackend:
             bounds=Rect(100, 200, 800, 600),
         )
         self.observations = 0
+        self.screenshots = 0
         self.calls: list[tuple] = []
 
     def list_windows(self):
@@ -53,14 +54,23 @@ class FakeComputerBackend:
     def open_url(self, url: str):
         self.calls.append(("open_url", url))
 
-    def observe(self, window_id: int, *, max_depth: int, max_nodes: int):
+    def observe(
+        self,
+        window_id: int,
+        *,
+        max_depth: int,
+        max_nodes: int,
+        screenshot: bool = True,
+    ):
         if window_id != self.window.id:
             raise ToolError("missing window")
         self.observations += 1
-        self.calls.append(("observe", max_depth, max_nodes))
+        self.calls.append(("observe", max_depth, max_nodes, screenshot))
+        if screenshot:
+            self.screenshots += 1
         return ComputerObservation(
             window=self.window,
-            screenshot=_PNG,
+            screenshot=_PNG if screenshot else b"",
             screenshot_width=800,
             screenshot_height=600,
             tree=(
@@ -95,6 +105,9 @@ class FakeComputerBackend:
 
     def click(self, window_id, x, y, *, click_count=1, mouse_button="left"):
         self.calls.append(("click", window_id, x, y, click_count, mouse_button))
+
+    def move(self, window_id, x, y):
+        self.calls.append(("move", window_id, x, y))
 
     def type_text(self, window_id, text):
         self.calls.append(("type", window_id, text))
@@ -237,6 +250,7 @@ class ComputerToolTests(unittest.TestCase):
         self.assertIn("800x600", vision.calls[0][2] or "")
         self.assertIn("coordinates", vision.calls[0][2] or "")
         self.assertEqual(backend.observations, 1)
+        self.assertEqual(backend.screenshots, 1)
 
     def test_open_url_is_native_and_returns_current_windows(self) -> None:
         runtime, backend, _ = self.runtime(app="chrome")
@@ -309,7 +323,7 @@ class ComputerToolTests(unittest.TestCase):
             runtime.computer("click", observation_id=token, x=10, y=10)
 
     def test_action_refresh_is_accessibility_only_by_default(self) -> None:
-        runtime, _, vision = self.runtime()
+        runtime, backend, vision = self.runtime()
         observation = runtime.computer(
             "observe",
             window_id=4242,
@@ -322,6 +336,8 @@ class ComputerToolTests(unittest.TestCase):
         )
         self.assertEqual(vision.calls, [])
         self.assertNotIn("vision", refreshed["observation"])
+        self.assertNotIn("screenshot", refreshed["observation"])
+        self.assertEqual(backend.screenshots, 1)
 
         result = runtime.computer(
             "click",
@@ -331,6 +347,28 @@ class ComputerToolTests(unittest.TestCase):
         )
         self.assertEqual(len(vision.calls), 1)
         self.assertFalse(result["observation"]["vision"]["cached"])
+        self.assertIn("screenshot", result["observation"])
+        self.assertEqual(backend.screenshots, 2)
+
+    def test_action_can_request_a_screenshot_without_vision(self) -> None:
+        runtime, backend, vision = self.runtime()
+        observation = runtime.computer(
+            "observe",
+            window_id=4242,
+            vision=False,
+            screenshot=False,
+        )["observation"]
+        self.assertNotIn("screenshot", observation)
+
+        result = runtime.computer(
+            "key",
+            observation_id=observation["observation_id"],
+            key="Tab",
+            screenshot=True,
+        )
+        self.assertEqual(vision.calls, [])
+        self.assertIn("screenshot", result["observation"])
+        self.assertEqual(backend.screenshots, 1)
 
     def test_identical_screenshots_reuse_cached_vision_description(self) -> None:
         runtime, backend, vision = self.runtime()
@@ -349,6 +387,7 @@ class ComputerToolTests(unittest.TestCase):
     def test_text_key_scroll_drag_and_value_actions_refresh(self) -> None:
         runtime, backend, _ = self.runtime()
         cases = (
+            ("move", {"x": 30, "y": 40}, ("move", 4242, 30, 40)),
             ("type", {"text": "hello"}, ("type", 4242, "hello")),
             ("key", {"key": "Control_L+a"}, ("key", 4242, "Control_L+a")),
             (
@@ -519,6 +558,83 @@ class ComputerToolTests(unittest.TestCase):
         self.assertIn(b"IHDR", encoded)
         self.assertIn(b"IDAT", encoded)
         self.assertIn(b"IEND", encoded)
+
+    def test_uia_worker_is_reused_across_requests(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows UI Automation only")
+        from minimalcode.computer_use.windows import WindowsComputerBackend
+
+        backend = WindowsComputerBackend()
+        try:
+            for _ in range(3):
+                self.assertTrue(backend._uia("ping", 0)["worker"])
+                process = backend._uia_process
+                self.assertIsNotNone(process)
+                pid = process.pid
+                self.assertIsNone(process.poll())
+            self.assertEqual(backend._uia_process.pid, pid)
+        finally:
+            backend.close()
+        self.assertIsNone(backend._uia_process)
+
+    def test_mouse_click_is_one_absolute_input_batch(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows SendInput only")
+        from minimalcode.computer_use.windows import (
+            _MOUSEEVENTF_ABSOLUTE,
+            _MOUSEEVENTF_MOVE,
+            _MOUSEEVENTF_VIRTUALDESK,
+            WindowsComputerBackend,
+        )
+
+        backend = WindowsComputerBackend()
+        info = WindowInfo(
+            id=4242,
+            app="notepad",
+            process_id=99,
+            title="Notes - Notepad",
+            bounds=Rect(100, 200, 800, 600),
+        )
+        batches = []
+        try:
+            with (
+                patch.object(backend, "_require_window", return_value=info),
+                patch.object(backend, "_activate_info"),
+                patch.object(backend, "_send_inputs", side_effect=batches.append),
+            ):
+                backend.click(4242, 10, 20, click_count=2)
+        finally:
+            backend.close()
+        self.assertEqual(len(batches), 1)
+        events = batches[0]
+        self.assertEqual(len(events), 5)
+        move_flags = events[0].mi.dwFlags
+        self.assertTrue(move_flags & _MOUSEEVENTF_MOVE)
+        self.assertTrue(move_flags & _MOUSEEVENTF_ABSOLUTE)
+        self.assertTrue(move_flags & _MOUSEEVENTF_VIRTUALDESK)
+
+    def test_foreground_window_skips_redundant_activation(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows activation only")
+        from minimalcode.computer_use.windows import WindowsComputerBackend
+
+        backend = WindowsComputerBackend()
+        info = WindowInfo(
+            id=4242,
+            app="notepad",
+            process_id=99,
+            title="Notes - Notepad",
+            bounds=Rect(100, 200, 800, 600),
+        )
+        try:
+            with patch.object(backend, "_user32") as user32:
+                user32.IsIconic.return_value = False
+                user32.GetForegroundWindow.return_value = info.id
+                backend._activate_info(info)
+                user32.SetForegroundWindow.assert_not_called()
+                user32.AttachThreadInput.assert_not_called()
+        finally:
+            backend.close()
 
     def test_agent_tool_loop_advertises_and_dispatches_computer(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

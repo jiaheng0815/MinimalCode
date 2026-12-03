@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch]$Worker)
 
 $ErrorActionPreference = "Stop"
 $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -220,95 +220,143 @@ function Find-ByRuntime {
     return $script:byRuntime[$RuntimeKey]
 }
 
+function Invoke-Request {
+    param([object]$Request)
+    try {
+        if ($null -eq $Request -or $null -eq $Request.action) {
+            throw "request must contain an action"
+        }
+        if ($Request.action -eq "ping") {
+            return @{ ok = $true; worker = $true }
+        }
+        $hwnd = [IntPtr]([long]$Request.hwnd)
+        if ($Request.action -eq "observe") {
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            if ($null -eq $root) {
+                throw "window does not expose UI Automation"
+            }
+            $script:maxDepth = [Math]::Max(1, [int]$Request.max_depth)
+            $script:maxNodes = [Math]::Max(1, [int]$Request.max_nodes)
+            $script:nodeCount = 0
+            $script:truncated = $false
+            $script:elements = [System.Collections.Generic.List[object]]::new()
+            $script:tree = [System.Collections.Generic.List[string]]::new()
+            $script:byRuntime = @{}
+            $script:focusedTarget = $null
+            $script:focusedLabel = ""
+            Add-Node $root 0
+            return @{
+                ok = $true
+                tree = ($script:tree -join "`n")
+                focused_element = Get-FocusedElement
+                selected_text = Get-SelectedText
+                elements = @($script:elements)
+                truncated = [bool]$script:truncated
+            }
+        }
+        $runtimeId = @($Request.runtime_id)
+        $runtimeKey = $runtimeId -join "."
+        $target = Find-ByRuntime $runtimeKey
+        if ($Request.action -eq "bounds") {
+            return @{ ok = $true; bounds = (Get-Bounds $target) }
+        }
+        if ($Request.action -eq "set_value") {
+            $pattern = $null
+            if ($target.TryGetCurrentPattern(
+                [System.Windows.Automation.ValuePattern]::Pattern,
+                [ref]$pattern
+            )) {
+                ([System.Windows.Automation.ValuePattern]$pattern).SetValue(
+                    [string]$Request.value
+                )
+                return @{ ok = $true; mode = "invoked" }
+            }
+            return @{
+                ok = $true
+                mode = "fallback"
+                bounds = (Get-Bounds $target)
+            }
+        }
+        if ([int]$Request.click_count -gt 1) {
+            return @{
+                ok = $true
+                mode = "fallback"
+                bounds = (Get-Bounds $target)
+            }
+        }
+        $pattern = $null
+        if ($target.TryGetCurrentPattern(
+            [System.Windows.Automation.InvokePattern]::Pattern,
+            [ref]$pattern
+        )) {
+            ([System.Windows.Automation.InvokePattern]$pattern).Invoke()
+            return @{ ok = $true; mode = "invoked" }
+        }
+        if ($target.TryGetCurrentPattern(
+            [System.Windows.Automation.SelectionItemPattern]::Pattern,
+            [ref]$pattern
+        )) {
+            ([System.Windows.Automation.SelectionItemPattern]$pattern).Select()
+            return @{ ok = $true; mode = "invoked" }
+        }
+        if ($target.TryGetCurrentPattern(
+            [System.Windows.Automation.TogglePattern]::Pattern,
+            [ref]$pattern
+        )) {
+            ([System.Windows.Automation.TogglePattern]$pattern).Toggle()
+            return @{ ok = $true; mode = "invoked" }
+        }
+        return @{
+            ok = $true
+            mode = "fallback"
+            bounds = (Get-Bounds $target)
+        }
+    }
+    catch {
+        return @{
+            ok = $false
+            error = Safe-Text $_.Exception.Message 1000
+        }
+    }
+}
+
+$script:byRuntime = @{}
+if ($Worker) {
+    while ($true) {
+        $raw = [Console]::In.ReadLine()
+        if ($null -eq $raw) {
+            break
+        }
+        if (-not $raw.Trim()) {
+            continue
+        }
+        try {
+            $request = $raw | ConvertFrom-Json
+            $result = Invoke-Request -Request $request
+        }
+        catch {
+            $result = @{
+                ok = $false
+                error = Safe-Text $_.Exception.Message 1000
+            }
+        }
+        Write-Result $result
+        [Console]::Out.Flush()
+    }
+    exit 0
+}
+
 try {
     $raw = [Console]::In.ReadToEnd()
     $request = $raw | ConvertFrom-Json
     if ($null -eq $request -or $null -eq $request.action) {
         throw "request must contain an action"
     }
-    $hwnd = [IntPtr]([long]$request.hwnd)
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    if ($null -eq $root) {
-        throw "window does not expose UI Automation"
+    $result = Invoke-Request -Request $request
+    Write-Result $result
+    if (-not $result.ok) {
+        exit 1
     }
-    $script:maxDepth = [Math]::Max(1, [int]$request.max_depth)
-    $script:maxNodes = [Math]::Max(1, [int]$request.max_nodes)
-    $script:nodeCount = 0
-    $script:truncated = $false
-    $script:elements = [System.Collections.Generic.List[object]]::new()
-    $script:tree = [System.Collections.Generic.List[string]]::new()
-    $script:byRuntime = @{}
-    $script:focusedTarget = $null
-    $script:focusedLabel = ""
-    Add-Node $root 0
-
-    if ($request.action -eq "observe") {
-        Write-Result @{
-            ok = $true
-            tree = ($script:tree -join "`n")
-            focused_element = Get-FocusedElement
-            selected_text = Get-SelectedText
-            elements = @($script:elements)
-            truncated = [bool]$script:truncated
-        }
-        exit 0
-    }
-
-    $runtimeId = @($request.runtime_id)
-    $runtimeKey = $runtimeId -join "."
-    $target = Find-ByRuntime $runtimeKey
-    if ($request.action -eq "bounds") {
-        Write-Result @{ ok = $true; bounds = (Get-Bounds $target) }
-        exit 0
-    }
-    if ($request.action -eq "set_value") {
-        $pattern = $null
-        if ($target.TryGetCurrentPattern(
-            [System.Windows.Automation.ValuePattern]::Pattern,
-            [ref]$pattern
-        )) {
-            ([System.Windows.Automation.ValuePattern]$pattern).SetValue([string]$request.value)
-            Write-Result @{ ok = $true; mode = "invoked" }
-            exit 0
-        }
-        $bounds = Get-Bounds $target
-        Write-Result @{ ok = $true; mode = "fallback"; bounds = $bounds }
-        exit 0
-    }
-
-    if ([int]$request.click_count -gt 1) {
-        $bounds = Get-Bounds $target
-        Write-Result @{ ok = $true; mode = "fallback"; bounds = $bounds }
-        exit 0
-    }
-
-    $pattern = $null
-    if ($target.TryGetCurrentPattern(
-        [System.Windows.Automation.InvokePattern]::Pattern,
-        [ref]$pattern
-    )) {
-        ([System.Windows.Automation.InvokePattern]$pattern).Invoke()
-        Write-Result @{ ok = $true; mode = "invoked" }
-        exit 0
-    }
-    if ($target.TryGetCurrentPattern(
-        [System.Windows.Automation.SelectionItemPattern]::Pattern,
-        [ref]$pattern
-    )) {
-        ([System.Windows.Automation.SelectionItemPattern]$pattern).Select()
-        Write-Result @{ ok = $true; mode = "invoked" }
-        exit 0
-    }
-    if ($target.TryGetCurrentPattern(
-        [System.Windows.Automation.TogglePattern]::Pattern,
-        [ref]$pattern
-    )) {
-        ([System.Windows.Automation.TogglePattern]$pattern).Toggle()
-        Write-Result @{ ok = $true; mode = "invoked" }
-        exit 0
-    }
-    $bounds = Get-Bounds $target
-    Write-Result @{ ok = $true; mode = "fallback"; bounds = $bounds }
 }
 catch {
     Write-Result @{ ok = $false; error = Safe-Text $_.Exception.Message 1000 }
