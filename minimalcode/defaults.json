@@ -1,7 +1,7 @@
 {
-  "provider": "deepseek",
-  "model": "deepseek-flash",
-  "thinking": "high",
+  "provider": "basalt",
+  "model": "Qwen4-35B-A3B-Basalt",
+  "thinking": "xhigh",
   "max_turns": 1000,
   "session": {
     "save": true
@@ -598,6 +598,30 @@
       "base_url": "http://localhost:8080/v1",
       "require_api_key": false,
       "context_window": 262144,
+      "thinking": "xhigh",
+      "timeout_seconds": 120,
+      "stream": true,
+      "include_usage": false,
+      "headers": {},
+      "extra_body": {}
+    },
+    "llama": {
+      "protocol": "openai_responses",
+      "base_url": "http://localhost:8080/v1",
+      "require_api_key": false,
+      "context_window": 262144,
+      "thinking": "xhigh",
+      "timeout_seconds": 120,
+      "stream": true,
+      "include_usage": false,
+      "headers": {},
+      "extra_body": {}
+    },
+    "basalt": {
+      "protocol": "openai_responses",
+      "base_url": "http://localhost:8080/v1",
+      "require_api_key": false,
+      "context_window": 524288,
       "thinking": "xhigh",
       "timeout_seconds": 120,
       "stream": true,

@@ -28,6 +28,7 @@ const PROTOCOL_LABELS = {
 // The provider dropdown's "define a new endpoint" entry. It is never a real
 // provider name, so it cannot collide with a preset or a custom block.
 const CUSTOM_PROVIDER = "__custom__";
+const AUTO_PROVIDER = "__auto__";
 
 const ICON_THINK =
   '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8a3.7 3.7 0 0 0-3.7 3.7c0 1.2.5 2 1.2 2.6.5.5.7.8.7 1.4v.6h3.6v-.6c0-.6.2-.9.7-1.4.7-.6 1.2-1.4 1.2-2.6A3.7 3.7 0 0 0 8 1.8Z"/><path d="M6.2 12.2h3.6M6.8 14h2.4"/></svg>';
@@ -60,6 +61,7 @@ const app = {
   tab: "model",
   browsing: null,
   turn: null,
+  modelInfo: null,
   // 折叠状态只存在于这台浏览器，文件夹本身由服务端保存。
   collapsed: readCollapsed(),
   // 思考块默认展开：流式时整段推理本来就是看得见的，刷新重建后也保持一致；
@@ -1410,9 +1412,101 @@ function currentProvider(name) {
   return (app.state.providers || []).find((item) => item.name === name) || null;
 }
 
+function formatContextWindow(value) {
+  if (!value) return "";
+  return `${Number(value).toLocaleString()} tokens`;
+}
+
+function renderModelHint(info) {
+  if (!dom.modelHint) return;
+  if (!info || !info.model) {
+    dom.modelHint.textContent = "";
+    return;
+  }
+  const parts = [];
+  if (info.provider) parts.push(`供应商：${info.provider}`);
+  if (info.context_window) {
+    parts.push(`上下文：${formatContextWindow(info.context_window)}`);
+  }
+  if (info.source === "remote") parts.push("来自供应商模型列表");
+  else if (info.source === "catalog") parts.push("来自内置模型目录");
+  else if (info.source === "provider") parts.push("来自供应商配置");
+  if (info.warning) parts.push(info.warning);
+  dom.modelHint.textContent = parts.join(" · ");
+}
+
+async function refreshModelInfo() {
+  const model = dom.modelInput.value.trim();
+  if (!model) {
+    app.modelInfo = null;
+    renderModelHint(null);
+    return;
+  }
+  const selected = dom.providerSelect.value;
+  const custom = selected === CUSTOM_PROVIDER;
+  const auto = selected === AUTO_PROVIDER;
+  const payload = {
+    model,
+    protocol: custom ? dom.protocolSelect.value : undefined,
+    fetch_context: true,
+  };
+  if (custom) {
+    payload.custom = true;
+    payload.name = dom.providerNameInput.value.trim();
+    payload.base_url = dom.baseUrlInput.value.trim();
+    const key = dom.keyInput.value.trim();
+    if (key) payload.api_key = key;
+  } else if (auto) {
+    payload.auto_provider = true;
+  } else {
+    payload.provider = selected;
+  }
+  try {
+    const result = await api("/api/model-info", payload);
+    if (dom.modelInput.value.trim() !== model) return;
+    app.modelInfo = result;
+    if (auto && currentProvider(result.provider)) {
+      dom.providerSelect.value = result.provider;
+      fillProviderFields();
+      dom.modelInput.value = model;
+      app.modelInfo = result;
+    }
+    renderModelHint(result);
+  } catch (error) {
+    app.modelInfo = null;
+    if (dom.modelHint) dom.modelHint.textContent = `无法识别：${error.message}`;
+  }
+}
+
 function fillProviderFields() {
-  const custom = dom.providerSelect.value === CUSTOM_PROVIDER;
+  app.modelInfo = null;
+  const selected = dom.providerSelect.value;
+  const custom = selected === CUSTOM_PROVIDER;
+  const auto = selected === AUTO_PROVIDER;
   dom.customFields.hidden = !custom;
+  dom.protocolSelect.disabled = auto;
+  if (auto) {
+    dom.modelOptions.replaceChildren();
+    const seen = new Set();
+    for (const provider of app.state ? app.state.providers || [] : []) {
+      for (const model of provider.models || []) {
+        if (seen.has(model)) continue;
+        seen.add(model);
+        const option = document.createElement("option");
+        option.value = model;
+        dom.modelOptions.append(option);
+      }
+    }
+    dom.modelInput.value = app.state && app.state.model ? app.state.model : "";
+    dom.apiKeySaved.hidden = true;
+    dom.apiKeyInput.hidden = true;
+    dom.keyInput.value = "";
+    dom.providerDescription.textContent = "根据模型 ID 自动选择对应的内置供应商";
+    dom.customHint.textContent = "";
+    dom.apiKeyHint.textContent = "识别供应商后会显示该供应商的 API Key 状态";
+    renderModelHint(null);
+    return;
+  }
   if (custom) {
     // 新接入点没有历史配置可填：格式从 Chat 开始，模型留空由服务端决定。
     dom.protocolSelect.value = "openai_chat";
@@ -1424,9 +1518,10 @@ function fillProviderFields() {
     dom.providerDescription.textContent = "任意 OpenAI 兼容、Anthropic 兼容或 DeepSeek 接口";
     dom.customHint.textContent = "保存后写入设置文件并立即切换过去，原来的厂家预设保持不变";
     dom.apiKeyHint.textContent = "还没有 API Key：远程接入点必须填，本地服务可以留空";
+    renderModelHint(null);
     return;
   }
-  const provider = currentProvider(dom.providerSelect.value);
+  const provider = currentProvider(selected);
   if (!provider) return;
   dom.protocolSelect.value = provider.protocol;
   const options = dom.modelOptions;
@@ -1450,6 +1545,15 @@ function fillProviderFields() {
       : `还没有 API Key${provider.api_key_env ? `，也可以设置环境变量 ${provider.api_key_env}` : ""}`;
   dom.providerDescription.textContent = provider.base_url || "";
   dom.apiKeyHint.textContent = keyHint;
+  const model = dom.modelInput.value.trim();
+  renderModelHint({
+    provider: provider.name,
+    model,
+    context_window:
+      (provider.model_contexts && provider.model_contexts[model]) ||
+      provider.context_window,
+    source: "provider",
+  });
 }
 
 function switchPanel(panel) {
@@ -1471,6 +1575,10 @@ function markThemeOptions() {
 function openSettings(panel) {
   if (!app.state) return;
   dom.providerSelect.replaceChildren();
+  const auto = document.createElement("option");
+  auto.value = AUTO_PROVIDER;
+  auto.textContent = "自动识别（按模型）";
+  dom.providerSelect.append(auto);
   for (const provider of app.state.providers || []) {
     const option = document.createElement("option");
     option.value = provider.name;
@@ -1507,12 +1615,19 @@ function closeSettings() {
 }
 
 async function saveSettings() {
-  const custom = dom.providerSelect.value === CUSTOM_PROVIDER;
+  const selected = dom.providerSelect.value;
+  const custom = selected === CUSTOM_PROVIDER;
+  const auto = selected === AUTO_PROVIDER;
   const payload = {
-    protocol: dom.protocolSelect.value,
     model: dom.modelInput.value.trim(),
   };
-  if (custom) {
+  if (auto) {
+    if (!payload.model) {
+      dom.modelHint.textContent = "自动识别需要模型 ID";
+      return;
+    }
+    payload.auto_provider = true;
+  } else if (custom) {
     // 新厂家只带名称与接入地址；服务端校验通过后才写入设置文件。
     const name = dom.providerNameInput.value.trim();
     const baseUrl = dom.baseUrlInput.value.trim();
@@ -1523,16 +1638,28 @@ async function saveSettings() {
     payload.custom = true;
     payload.name = name;
     payload.base_url = baseUrl;
+    payload.protocol = dom.protocolSelect.value;
   } else {
-    payload.provider = dom.providerSelect.value;
+    payload.provider = selected;
+    payload.protocol = dom.protocolSelect.value;
+  }
+  if (
+    app.modelInfo &&
+    app.modelInfo.model === payload.model &&
+    app.modelInfo.context_window &&
+    app.modelInfo.source === "remote"
+  ) {
+    payload.context_window = app.modelInfo.context_window;
+    payload.context_window_auto = true;
   }
   const key = dom.keyInput.value.trim();
   if (key) payload.api_key = key;
+  payload.fetch_context = true;
   dom.settingsSave.disabled = true;
   try {
     renderState(await api("/api/settings", payload));
     closeSettings();
-    toast(custom ? "自定义 API 已保存" : "设置已保存");
+    toast(custom ? "自定义 API 已保存" : auto ? "已按模型自动切换" : "设置已保存");
     await loadLibrary();
   } catch (error) {
     dom.apiKeyHint.textContent = `保存失败：${error.message}`;
@@ -1662,6 +1789,7 @@ function cacheDom() {
   dom.protocolSelect = $("protocol-select");
   dom.modelInput = $("model-input");
   dom.modelOptions = $("model-options");
+  dom.modelHint = $("model-hint");
   dom.providerDescription = $("provider-description");
   dom.apiKeySaved = $("api-key-saved");
   dom.apiKeyInput = $("api-key-input");
@@ -1799,7 +1927,9 @@ function bindEvents() {
       applyTheme();
     });
   }
-  dom.providerSelect.addEventListener("change", fillProviderFields);
+  dom.providerSelect.addEventListener("change", () => fillProviderFields());
+  dom.modelInput.addEventListener("change", refreshModelInfo);
+  dom.baseUrlInput.addEventListener("change", refreshModelInfo);
   dom.apiKeyChange.addEventListener("click", () => {
     dom.apiKeySaved.hidden = true;
     dom.apiKeyInput.hidden = false;

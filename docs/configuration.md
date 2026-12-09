@@ -448,6 +448,9 @@ neither: the next user turn does not need them, and some servers reject a stale
 | `api_key` | no | Inline API key; prefer an environment variable |
 | `require_api_key` | no | Defaults to true when `api_key_env` is set; a loopback endpoint added from the page is written with `false` when no key is given |
 | `thinking` | no | Default reasoning effort for this provider (`EFFORT_LEVELS`); `--thinking` and `/effort` still win |
+| `context_window` | no | Token window sent to compaction. A user value wins; otherwise a known model window is selected automatically |
+| `context_window_auto` | no | Marks a generated `context_window` so a later model change can recompute it; `false` marks a pinned value |
+| `context_window_model` | no | Model ID the generated window describes; reusing that model keeps the resolved value even when remote metadata differs from the built-in estimate |
 
 Reserved request fields (`model`, `messages`, `stream`, `tools`, `tool_choice`) cannot be overridden through `extra_body`. The Anthropic payload also reserves `max_tokens`, `system`, and `thinking`.
 
@@ -484,9 +487,41 @@ protocol, refuses the switch with a reason.
 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` and must not exist yet: the command never
 overwrites a bundled preset. `--protocol` defaults to `openai_chat`, `--model`
 also becomes the default model, and the credential comes from `--api-key-env`
-or `--api-key`. The page requires a key for a non-loopback endpoint and writes
+or `--api-key`. `--context-window N` pins a window; otherwise a recognized
+model family supplies one automatically. The page requires a key for a
+non-loopback endpoint and writes
 `require_api_key: false` when a loopback one is saved without one. Editing
 `providers.<name>` by hand stays supported; nothing else in the file changes.
+
+### Model recognition and context discovery
+
+A bare model passed to `--model`, `config set-model`, or `/model` is matched
+against configured provider presets. For example, `gpt-4.1` selects `openai`,
+`claude-sonnet-4` selects `anthropic`, `gemini-2.5-pro` selects `google`, and
+`qwen3-coder` selects `dashscope`. A recognized `provider/model` prefix is
+stripped before the request. An unknown model stays on the current provider so
+gateway-specific IDs keep working; an explicit `--provider` or provider
+selection always wins.
+
+Context windows are resolved in this order: a client-side suffix such as
+`[1m]`, an explicitly pinned `context_window`, known model-family metadata,
+remote model metadata, then the provider preset's fallback. The web page calls
+`/api/model-info` while the model field changes. It reads standard
+OpenAI-compatible `/models` responses (`context_length`,
+`max_context_length`, `max_model_len`, llama.cpp's `meta.n_ctx`, and related
+fields), plus Ollama's
+`/api/show` and LM Studio's `/api/v0/models` when those local services are in
+use. Discovery has a short timeout, a bounded response body, refuses redirects,
+and silently falls back when the endpoint exposes no metadata. Loopback
+providers query their metadata before applying a model-family estimate, because
+a local server may serve a smaller window than the model's training context.
+
+The page's `自动识别（按模型）` option uses the same path before saving. The
+selected provider, model, and generated window are written to the matching
+`providers.<name>` block. `context_window_auto: true` lets a later model change
+replace that generated value; `context_window_model` prevents a factory rebuild
+from replacing an already discovered value for the same model. An explicit
+`context_window` without the auto marker stays pinned.
 
 ### Which provider supplies the DeepSeek feature set
 
@@ -628,19 +663,22 @@ provider's `vision` endpoint.
 | `lmstudio` | none (`require_api_key: false`) | `openai_chat` |
 | `vllm` | none (`require_api_key: false`) | `openai_chat` |
 | `ninfer` | none (`require_api_key: false`) | `openai_chat` |
+| `llama` | none (`require_api_key: false`) | `openai_responses` |
 
-Presets pin the endpoint and the credential variable only. `context_window` is a conservative `32768` for `ollama`, `lmstudio`, and `vllm`, `262144` for `ninfer` (a local server started for a large model), and the vendor's headline window for the rest; override it in `settings.json` when a different model needs more or less. Regional or plan-specific endpoints (MiniMax's `https://api.minimax.cn/v1`, StepFun's `https://api.stepfun.ai/v1`, Volcengine's `step_plan` endpoint) are a `base_url` override away. Cohere's compatibility API rejects `stream_options`, so its preset sets `include_usage: false`. Providers that need a signature or a query string per request (Azure OpenAI's `api-version`, Bedrock, Vertex) are not presets: configure them manually with `headers` and a full endpoint `base_url`.
+Presets pin the endpoint and the credential variable only. `context_window` is a conservative `32768` for `ollama`, `lmstudio`, and `vllm`, `262144` for `ninfer` and `llama`, and the vendor's headline window for the rest. `llama` is llama.cpp's keyless Responses endpoint; every normal message item carries an explicit `type: "message"` so its strict parser accepts multi-turn history. When a selected model belongs to a recognized family, its model-level window replaces the preset fallback unless the user pinned `context_window`; an explicit `context_window_auto: false` records that choice. Regional or plan-specific endpoints (MiniMax's `https://api.minimax.cn/v1`, StepFun's `https://api.stepfun.ai/v1`, Volcengine's `step_plan` endpoint) are a `base_url` override away. Cohere's compatibility API rejects `stream_options`, so its preset sets `include_usage: false`. Providers that need a signature or a query string per request (Azure OpenAI's `api-version`, Bedrock, Vertex) are not presets: configure them manually with `headers` and a full endpoint `base_url`.
 
 A preset may also pin the reasoning effort with `thinking`. `ninfer` ships `thinking: xhigh`, so a session that selects it starts at that level without touching the global setting. The precedence is `--thinking` / `/effort` → `providers.<name>.thinking` → the top-level `thinking`, so an explicit flag or the interactive command always wins, and every provider without the key keeps the global value. A value outside `EFFORT_LEVELS` is rejected when the provider is resolved, with the file name and key in the message.
 
-`/model provider/model` switches the provider and model for the current session only; it does not rewrite `settings.json`. The switch rebuilds the web and vision clients, so a provider without those blocks stops advertising the corresponding tools, and it rebuilds the tool runtime so subagents inherit the new provider and model. Media tools follow the DeepSeek feature source instead: a provider without a `media` block keeps them while another DeepSeek block is configured. Use `/model` without arguments to list the active model and only the providers whose credentials are available: an inline `api_key`, an auth header, a set `api_key_env`, or `require_api_key: false`. Providers with a missing key are omitted instead of listed as unavailable.
+`/model provider/model` switches the provider and model for the current session only; it does not rewrite `settings.json`. `/model <model>` may omit the provider when the model family is recognizable. The switch rebuilds the web and vision clients, so a provider without those blocks stops advertising the corresponding tools, and it rebuilds the tool runtime so subagents inherit the new provider and model. Media tools follow the DeepSeek feature source instead: a provider without a `media` block keeps them while another DeepSeek block is configured. Use `/model` without arguments to list the active model and only the providers whose credentials are available: an inline `api_key`, an auth header, a set `api_key_env`, or `require_api_key: false`. Providers with a missing key are omitted instead of listed as unavailable.
 
 The settings panel of the web UI (`minimalcode --web`) writes the same keys as
 `config set-provider` / `config set-model`, plus provider-scoped overrides:
 `providers.<name>.model` (pins the model for that vendor),
 `providers.<name>.protocol` (changes the API format without touching `base_url`,
 for a gateway that serves more than one wire format), and `providers.<name>.base_url`
-(when the custom-API form defines or edits an endpoint). Choosing "自定义 API…"
+(when the custom-API form defines or edits an endpoint). The model field shows
+the inferred provider and context window; choosing "自动识别（按模型）" selects
+the matching built-in provider before saving. Choosing "自定义 API…"
 writes a whole new `providers.<name>` block with `protocol`, `base_url`, and
 optionally `model`, `api_key`, and `require_api_key`. An API key typed in the page
 is stored as `providers.<name>.api_key`; the page only ever reports whether a key

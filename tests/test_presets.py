@@ -94,5 +94,14 @@ class NinferPresetTests(unittest.TestCase):
         )
 
 
+class LlamaPresetTests(unittest.TestCase):
+    def test_llama_cpp_uses_the_responses_protocol(self) -> None:
+        preset = DEFAULT_SETTINGS["providers"]["llama"]
+        self.assertEqual(preset["protocol"], "openai_responses")
+        self.assertEqual(preset["base_url"], "http://localhost:8080/v1")
+        self.assertIs(preset["require_api_key"], False)
+        self.assertEqual(preset["context_window"], 262144)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,13 @@ from ..highlight import strip_ansi
 from ..httpclient import is_loopback_url
 from ..media import ProviderMediaClient
 from ..provider import create_provider
+from ..provider.catalog import (
+    configured_provider_for_prefix,
+    context_window_for_model,
+    fetch_model_context,
+    infer_provider_name,
+    model_part,
+)
 from ..session import Session, SessionStore
 from ..shell import detect_shell
 from ..tools import ToolRuntime
@@ -41,6 +48,7 @@ from .thinking import ThinkingLog
 # The wire formats a provider block may use. Kept in one place because the
 # settings panel offers exactly these and the override is validated here.
 PROTOCOLS = ("openai_chat", "openai_responses", "anthropic_messages", "deepseek_web")
+AUTO_PROVIDER = "__auto__"
 # Roles a browser transcript can render. `latest_reminder` is a per-turn
 # DeepSeek extension and tool results belong to the tool loop, not the chat.
 _VISIBLE_ROLES = {"user": "user", "assistant": "assistant"}
@@ -262,10 +270,29 @@ class WebRuntime:
         # Reasoning is display-only and never enters the JSONL transcript, so
         # the page needs its own record to reopen a 思考 block after a reload.
         self.reasoning = ThinkingLog(settings)
+        providers = settings.data.get("providers")
+        provider_was_given = provider is not None
+        if provider is None and model:
+            inferred = (
+                infer_provider_name(model, providers)
+                if isinstance(providers, dict)
+                else None
+            )
+            if inferred is not None:
+                provider = inferred
         self.provider_name = provider or str(settings.data.get("provider", ""))
         # An empty selection means "let the provider preset and the global
         # setting decide", which is what the CLI does without -m/--model.
-        self.model = (model or "").strip()
+        self.model = (
+            model_part(model, providers)
+            if (
+                model
+                and not provider_was_given
+                and isinstance(providers, dict)
+                and provider
+            )
+            else (model or "").strip()
+        )
         self._agent: WebAgent | None = None
         self._session: Session | None = None
         # A session picked in the sidebar; adopted instead of a new one when the
@@ -319,6 +346,58 @@ class WebRuntime:
         if isinstance(preset, str) and preset.strip():
             return preset
         return self._default_model()
+
+    @staticmethod
+    def _context_window_from_block(block: Any) -> int | None:
+        if not isinstance(block, dict):
+            return None
+        value = block.get("context_window")
+        if isinstance(value, bool):
+            return None
+        try:
+            window = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return window if window > 0 else None
+
+    def current_context_window(self) -> int | None:
+        """Return the window the live provider would use for this model."""
+        provider = self._provider
+        if provider is not None:
+            try:
+                window = int(getattr(provider, "context_window", 0))
+            except (TypeError, ValueError, OverflowError):
+                window = 0
+            if window > 0:
+                return window
+        model = self.effective_model()
+        try:
+            block = self._provider_block(self.provider_name)
+        except ConfigError:
+            block = None
+        configured = self._context_window_from_block(block)
+        if self.settings.provider_has_override(self.provider_name, "context_window"):
+            return configured
+        if (
+            isinstance(block, dict)
+            and block.get("context_window_auto") is True
+            and block.get("context_window_model") == model
+        ):
+            return configured
+        local_endpoint = isinstance(block, dict) and _is_loopback_url(
+            block.get("base_url")
+        )
+        inferred = (
+            None
+            if local_endpoint
+            else context_window_for_model(model, provider=self.provider_name)
+        )
+        if inferred is not None:
+            return inferred
+        preset = self.settings.provider_preset_value(
+            self.provider_name, "context_window"
+        )
+        return preset if isinstance(preset, int) else configured
 
     def _chat_config(self) -> dict[str, Any]:
         """Return the config of the provider that carries the chat request."""
@@ -381,12 +460,47 @@ class WebRuntime:
             for candidate in (block.get("model"), default_model):
                 if isinstance(candidate, str) and candidate and candidate not in models:
                     models.append(candidate)
+            configured_window = self._context_window_from_block(block)
+            explicit_window = self.settings.provider_has_override(
+                name, "context_window"
+            )
+            generated_model = block.get("context_window_model")
+            generated_window = (
+                block.get("context_window_auto") is True
+                and isinstance(generated_model, str)
+                and generated_model == (block.get("model") or default_model)
+            )
+            if not explicit_window and not generated_window:
+                preset_window = self.settings.provider_preset_value(
+                    name, "context_window"
+                )
+                if isinstance(preset_window, int) and not isinstance(
+                    preset_window, bool
+                ):
+                    configured_window = preset_window
+            model_contexts: dict[str, int] = {}
+            local_endpoint = _is_loopback_url(block.get("base_url"))
+            for candidate in models:
+                window = context_window_for_model(candidate, provider=name)
+                use_configured = configured_window is not None and (
+                    explicit_window
+                    or (
+                        block.get("context_window_auto") is True
+                        and generated_model == candidate
+                    )
+                )
+                if local_endpoint or use_configured or window is None:
+                    window = configured_window
+                if window is not None:
+                    model_contexts[candidate] = window
             providers.append(
                 {
                     "name": name,
                     "protocol": str(block.get("protocol", "openai_chat")),
                     "base_url": str(block.get("base_url", "")),
                     "models": models,
+                    "context_window": self._context_window_from_block(block),
+                    "model_contexts": model_contexts,
                     "has_api_key": provider_api_key(block) is not None,
                     "api_key_env": str(block.get("api_key_env") or ""),
                     "local": _is_loopback_url(block.get("base_url")),
@@ -407,6 +521,7 @@ class WebRuntime:
             "provider": self.provider_name,
             "protocol": current["protocol"] if current else "",
             "model": self.effective_model(),
+            "context_window": self.current_context_window(),
             "providers": providers,
             "protocols": list(PROTOCOLS),
             "read_only": self.read_only,
@@ -823,6 +938,112 @@ class WebRuntime:
             raise ConfigError("speech synthesis returned no audio")
         return {"audio": bytes(audio), "format": result.get("format") or "wav"}
 
+    def inspect_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a model without changing settings.
+
+        The settings page calls this while the user edits the model field. The
+        response names the inferred provider, a context window when known, and
+        where that window came from. A remote lookup is best effort and bounded.
+        """
+        if not isinstance(payload, dict):
+            raise ConfigError("model lookup payload must be an object")
+        raw_model = payload.get("model")
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            raise ConfigError("model is required")
+        model = raw_model.strip()
+        providers = self._providers()
+        custom = bool(payload.get("custom"))
+        auto = bool(payload.get("auto_provider"))
+        requested = payload.get("provider")
+        if custom:
+            name = str(payload.get("name") or "custom")
+            config: dict[str, Any] = {}
+        else:
+            auto_selection = (
+                auto
+                or requested is None
+                or requested == ""
+                or requested == AUTO_PROVIDER
+            )
+            if auto_selection:
+                inferred = infer_provider_name(
+                    model,
+                    providers,
+                    current=self.provider_name,
+                )
+                if inferred is None:
+                    raise ConfigError("cannot infer a provider for this model")
+                name = inferred
+                if "/" in model:
+                    prefix = model.split("/", 1)[0]
+                    if configured_provider_for_prefix(prefix, providers):
+                        model = model_part(model, providers)
+            else:
+                if not isinstance(requested, str) or requested not in providers:
+                    raise ConfigError(f"unknown provider: {requested!r}")
+                name = requested
+            try:
+                _, config = self.settings.provider_config(name)
+            except ConfigError:
+                block = self._providers().get(name)
+                config = copy.deepcopy(block) if isinstance(block, dict) else {}
+
+        protocol = payload.get("protocol")
+        if protocol is not None:
+            if not isinstance(protocol, str) or protocol not in PROTOCOLS:
+                raise ConfigError(f"unsupported protocol: {protocol!r}")
+            config["protocol"] = protocol
+        base_url = payload.get("base_url")
+        if base_url is not None:
+            if not isinstance(base_url, str) or not base_url.strip():
+                raise ConfigError("base_url must be a non-empty string")
+            config["base_url"] = base_url.strip()
+        api_key = payload.get("api_key")
+        if api_key is not None:
+            if not isinstance(api_key, str):
+                raise ConfigError("api_key must be a string")
+            if api_key.strip():
+                config["api_key"] = api_key.strip()
+        if not config.get("base_url"):
+            raise ConfigError("a provider or base_url is required")
+
+        configured_window = None
+        if not custom and self.settings.provider_has_override(name, "context_window"):
+            configured_window = self._context_window_from_block(config)
+        local_endpoint = _is_loopback_url(config.get("base_url"))
+        catalog_window = context_window_for_model(model, provider=name)
+        window = configured_window or (None if local_endpoint else catalog_window)
+        source = (
+            "provider"
+            if configured_window is not None
+            else "catalog"
+            if window is not None
+            else ""
+        )
+        remote_attempted = False
+        if window is None and payload.get("fetch_context", True):
+            remote_attempted = True
+            window = fetch_model_context(name, config, model)
+            if window is not None:
+                source = "remote"
+        if window is None:
+            if local_endpoint:
+                window = self._context_window_from_block(config)
+            else:
+                window = catalog_window
+            if window is not None:
+                source = "provider"
+        warning = ""
+        if window is None and remote_attempted:
+            warning = "供应商模型列表没有返回上下文窗口，将使用供应商默认值"
+        return {
+            "provider": name,
+            "model": model,
+            "context_window": window,
+            "source": source,
+            "warning": warning,
+        }
+
     @_mutating
     def apply_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Persist the provider/format/model/API key chosen in the page.
@@ -847,6 +1068,14 @@ class WebRuntime:
             raise ConfigError("settings payload must be an object")
         custom = bool(payload.get("custom"))
         name = payload.get("name") if custom else payload.get("provider")
+        auto_provider = bool(payload.get("auto_provider")) or (
+            not custom and name == AUTO_PROVIDER
+        )
+        model = payload.get("model")
+        if model is not None:
+            if not isinstance(model, str):
+                raise ConfigError("model must be a string")
+            model = model.strip()
         if custom:
             if not isinstance(name, str) or not name.strip():
                 raise ConfigError("a custom API needs a name")
@@ -857,6 +1086,21 @@ class WebRuntime:
                 )
             if name in self._providers():
                 raise ConfigError(f"provider {name!r} already exists")
+        elif auto_provider:
+            if not model:
+                raise ConfigError("automatic provider selection needs a model")
+            inferred = infer_provider_name(
+                model,
+                self._providers(),
+                current=self.provider_name,
+            )
+            if inferred is None:
+                raise ConfigError("cannot infer a provider for this model")
+            name = inferred
+            if "/" in model:
+                prefix = model.split("/", 1)[0]
+                if configured_provider_for_prefix(prefix, self._providers()):
+                    model = model_part(model, self._providers())
         elif name is not None and (
             not isinstance(name, str) or name not in self._providers()
         ):
@@ -866,11 +1110,6 @@ class WebRuntime:
             not isinstance(protocol, str) or protocol not in PROTOCOLS
         ):
             raise ConfigError(f"unsupported protocol: {protocol!r}")
-        model = payload.get("model")
-        if model is not None:
-            if not isinstance(model, str):
-                raise ConfigError("model must be a string")
-            model = model.strip()
         api_key = payload.get("api_key")
         if api_key is not None:
             if not isinstance(api_key, str):
@@ -891,6 +1130,51 @@ class WebRuntime:
             )
 
         target = name or self.provider_name
+        manual_context = payload.get("context_window")
+        if manual_context is not None and (
+            not isinstance(manual_context, int)
+            or isinstance(manual_context, bool)
+            or manual_context < 1
+        ):
+            raise ConfigError("context_window must be a positive integer")
+        existing_block = self._providers().get(target)
+        explicit_context = isinstance(existing_block, dict) and (
+            self.settings.provider_has_override(target, "context_window")
+        )
+        lookup_base_url = (
+            base_url
+            if isinstance(base_url, str) and base_url
+            else existing_block.get("base_url")
+            if isinstance(existing_block, dict)
+            else None
+        )
+        local_endpoint = _is_loopback_url(lookup_base_url)
+        automatic_context = (
+            context_window_for_model(model, provider=target)
+            if model and not local_endpoint
+            else None
+        )
+        if (
+            automatic_context is None
+            and manual_context is None
+            and model
+            and not explicit_context
+            and payload.get("fetch_context")
+        ):
+            lookup_config = (
+                copy.deepcopy(existing_block)
+                if isinstance(existing_block, dict)
+                else {}
+            )
+            if protocol:
+                lookup_config["protocol"] = protocol
+            if base_url:
+                lookup_config["base_url"] = base_url
+            if api_key:
+                lookup_config["api_key"] = api_key
+            if lookup_config.get("base_url"):
+                automatic_context = fetch_model_context(target, lookup_config, model)
+
         block: dict[str, Any] = {}
         updates: dict[str, Any] = {}
         if name:
@@ -904,6 +1188,15 @@ class WebRuntime:
             block["api_key"] = api_key
         if base_url:
             block["base_url"] = base_url
+        if manual_context is not None:
+            block["context_window"] = manual_context
+            block["context_window_auto"] = bool(payload.get("context_window_auto"))
+            if model:
+                block["context_window_model"] = model
+        elif automatic_context is not None and not explicit_context:
+            block["context_window"] = automatic_context
+            block["context_window_auto"] = True
+            block["context_window_model"] = model
         if custom:
             # A new endpoint must not inherit another protocol's request shape,
             # so the format is explicit even when the page sent the default.

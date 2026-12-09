@@ -175,13 +175,14 @@ with `-32601`; the client has no second model call to offer.
 | `common.py` | Usage/content/argument normalization shared by every protocol |
 | `server_tools.py` | DeepSeek server-tool blocks: parse, normalize for display, replay read links |
 | `types.py` | `ToolCall`, `ProviderReply` (content, calls, usage, preserved protocol blocks, reasoning, title) |
-| `factory.py` | `create_provider` and provider/model/effort resolution |
+| `catalog.py` | Model-family provider inference, local context-window estimates, and bounded `/models` metadata discovery |
+| `factory.py` | `create_provider` and provider/model/effort/context resolution |
 
 ### `webui/`
 
 | Module | Responsibility |
 |---|---|
-| `runtime.py` | `WebRuntime`: vendor/format/model/API-key/custom-endpoint writes, workspace switch, session list and reopen, thinking switch, DeepSeek switches, capability split between the chat and feature providers, one streamed turn |
+| `runtime.py` | `WebRuntime`: vendor/format/model/API-key/custom-endpoint writes, automatic model lookup, context-window writes, workspace switch, session list and reopen, thinking switch, DeepSeek switches, capability split between the chat and feature providers, one streamed turn |
 | `server.py` | `ThreadingHTTPServer` routes, `Host`/`Origin` checks, SSE framing, bounded JSON and upload bodies, directory listing for the folder picker |
 | `library.py` | `FolderLibrary`: folder index and conversation-to-folder filing (`<home>/webui/folders.json`) |
 | `thinking.py` | `ThinkingLog`: display-only reasoning blocks that survive a reload (`<home>/webui/thinking.json`) |
@@ -312,6 +313,7 @@ The HTTP surface is deliberately small; every route below is loopback-only.
 | `/api/sessions` | GET | Conversations and the folder index for this workspace |
 | `/api/browse?path=` | GET | Subdirectory names only, for the folder picker |
 | `/api/chat` | POST | One streamed turn, framed as SSE events |
+| `/api/model-info` | POST | Infer a model's provider and resolve a local or remote context window without changing settings |
 | `/api/settings` | POST | Delta write of provider, format, model, and key; `custom` + `name` + `base_url` define a new endpoint |
 | `/api/session` | POST | Reopen a recorded conversation |
 | `/api/session/delete` | POST | Delete one conversation |

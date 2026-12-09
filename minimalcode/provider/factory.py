@@ -7,6 +7,13 @@ import re
 import httpx2
 
 from ..config import Settings
+from ..httpclient import is_loopback_url
+from .catalog import (
+    configured_provider_for_prefix,
+    context_window_for_model,
+    infer_provider_name,
+    model_part,
+)
 from .client import OpenAICompatibleProvider
 
 _CONTEXT_SUFFIX = re.compile(r"^(?P<model>.+?)\[(?P<size>\d+)(?P<unit>[kKmM])\]$")
@@ -39,7 +46,16 @@ def create_provider(
     An explicit argument wins over the provider default, which wins over the
     global model setting.
     """
-    name, config = settings.provider_config(provider_name)
+    requested_provider = provider_name
+    if requested_provider is None and model:
+        providers = settings.data.get("providers")
+        if isinstance(providers, dict):
+            requested_provider = infer_provider_name(model, providers)
+            if "/" in model:
+                prefix = model.split("/", 1)[0]
+                if configured_provider_for_prefix(prefix, providers):
+                    model = model_part(model, providers)
+    name, config = settings.provider_config(requested_provider)
     provider_default_model = config.get("model")
     effective_model = (
         model
@@ -60,6 +76,29 @@ def create_provider(
         # wire, and it overrides a context_window that was configured without
         # knowing which model suffix the user asked for.
         config["context_window"] = suffix_window
+    elif not settings.provider_has_override(name, "context_window"):
+        generated_for_model = (
+            config.get("context_window_auto") is True
+            and config.get("context_window_model") == effective_model
+        )
+        if generated_for_model:
+            known_window = None
+        elif is_loopback_url(str(config.get("base_url") or "")):
+            # A local server's served window may be much smaller than the model
+            # family's training context. Keep the conservative local preset
+            # until model-list discovery supplies the actual value.
+            known_window = None
+        else:
+            known_window = context_window_for_model(effective_model, provider=name)
+            if known_window is None:
+                known_window = settings.provider_preset_value(name, "context_window")
+                if not isinstance(known_window, int) or isinstance(known_window, bool):
+                    known_window = None
+        if known_window is not None:
+            # Presets carry a vendor-wide window, while a model can be much
+            # smaller or larger. Use the per-model estimate unless the user
+            # explicitly pinned this provider's context_window.
+            config["context_window"] = known_window
     provider = OpenAICompatibleProvider(
         name=name,
         config=config,

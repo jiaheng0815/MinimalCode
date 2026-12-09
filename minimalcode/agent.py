@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
@@ -290,6 +291,9 @@ class AgentResult:
     # True when at least one turn in this run had no provider-reported usage and
     # the numbers came from ``estimate_tokens`` instead.
     usage_estimated: bool = False
+    # Completion tokens produced per second of streaming time in this run.
+    # Zero when nothing was generated or no streaming time was measured.
+    tokens_per_second: float = 0.0
 
 
 SUMMARY_PROMPT = """\
@@ -440,6 +444,13 @@ class Agent:
             "cached_tokens": 0,
             "reasoning_tokens": 0,
         }
+        # Generation-speed bookkeeping: ``_stream_seconds`` accumulates the time
+        # between the first answer/reasoning delta of a turn and the last one,
+        # excluding tool execution and thinking time. ``_stream_tokens`` holds
+        # the completion tokens produced during those spans.
+        self._stream_seconds = 0.0
+        self._stream_tokens = 0
+        self._stream_started: float | None = None
         # Documents uploaded by `/attach` wait here until the next user message
         # carries them; a `file_id` has no meaning outside a user turn.
         self.pending_attachments: list[dict[str, Any]] = []
@@ -547,6 +558,9 @@ class Agent:
             self.total_usage[key] += int(normalized.get(key, 0))
         if update_prompt_state:
             self.last_prompt_tokens = int(normalized.get("prompt_tokens", 0))
+            # Completion tokens of this turn belong to the generation spans the
+            # delta callbacks just timed.
+            self._stream_tokens += int(normalized.get("completion_tokens", 0))
         if estimated:
             self.estimated_turns += 1
         self.session.append_usage(normalized)
@@ -582,10 +596,22 @@ class Agent:
         if self._thinking_renderer.finish() and self._highlighter is not None:
             self._highlighter.note_external_newline()
 
+    def _note_stream_activity(self) -> None:
+        """Mark a delta as part of an active generation span.
+
+        The clock starts on the first answer or reasoning delta and stops at
+        ``_finish_delta``: prompt processing and tool execution are excluded so
+        the speed reflects streaming, not the whole turn.
+        """
+        if self._stream_started is None:
+            self._stream_started = time.monotonic()
+
     def _write_delta(self, text: str) -> None:
         # Close the reasoning block first, so the answer never continues on the
         # styled line the reasoning was written to.
         self._close_thinking()
+        if text:
+            self._note_stream_activity()
         if self.stream_output:
             if self._highlighter is not None:
                 self._highlighter.feed(text)
@@ -597,10 +623,15 @@ class Agent:
 
     def _write_thinking(self, text: str) -> None:
         """Render one reasoning delta in the six-level heading style."""
+        if text:
+            self._note_stream_activity()
         if self._thinking_renderer is not None:
             self._thinking_renderer.feed(text)
 
     def _finish_delta(self) -> None:
+        if self._stream_started is not None:
+            self._stream_seconds += time.monotonic() - self._stream_started
+            self._stream_started = None
         self._close_thinking()
         if self._highlighter is not None:
             self._highlighter.finish()
@@ -874,6 +905,9 @@ class Agent:
         self._repair_history()
         usage_before = dict(self.total_usage)
         estimated_before = self.estimated_turns
+        self._stream_seconds = 0.0
+        self._stream_tokens = 0
+        self._stream_started = None
         reminder = self._reminder_message()
         if reminder is not None:
             self.session.append_message(reminder)
@@ -1002,6 +1036,11 @@ class Agent:
             self._clawd.turn_end()
         else:
             self._clawd.turn_failed()
+        # Close a span the provider never finished, so an interrupted stream
+        # still contributes its time instead of leaking into the next run.
+        if self._stream_started is not None:
+            self._stream_seconds += time.monotonic() - self._stream_started
+            self._stream_started = None
         return AgentResult(
             text=final_text,
             completed=final_completed,
@@ -1012,6 +1051,11 @@ class Agent:
             },
             turns=turn,
             usage_estimated=self.estimated_turns > estimated_before,
+            tokens_per_second=(
+                self._stream_tokens / self._stream_seconds
+                if self._stream_seconds > 0 and self._stream_tokens > 0
+                else 0.0
+            ),
         )
 
     def _report_incomplete(
@@ -1267,6 +1311,9 @@ class Agent:
         self.estimated_turns = 0
         self._system_prompt = None
         self.total_usage = dict.fromkeys(self.total_usage, 0)
+        self._stream_seconds = 0.0
+        self._stream_tokens = 0
+        self._stream_started = None
         self._clawd.retarget(session.session_id, session.cwd)
         self._clawd.session_start()
 
@@ -1334,6 +1381,11 @@ class Agent:
             "context_window": self.provider.context_window,
             "usage": dict(self.total_usage),
             "usage_estimated": self.estimated_turns > 0,
+            "tokens_per_second": (
+                self._stream_tokens / self._stream_seconds
+                if self._stream_seconds > 0 and self._stream_tokens > 0
+                else 0.0
+            ),
             "read_only": getattr(self.tools, "read_only", False),
             "tools": sorted(self._allowed_tools() or ()),
             "sandbox": summary() if callable(summary) else {"enabled": False},

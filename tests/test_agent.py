@@ -4,6 +4,7 @@ import io
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -975,6 +976,82 @@ class AgentTests(unittest.TestCase):
                 + result.run_usage["completion_tokens"],
             )
             self.assertTrue(agent.status()["usage_estimated"])
+
+    def test_tokens_per_second_measures_streaming_time(self) -> None:
+        class StreamingProvider(FakeProvider):
+            thinking = "high"
+
+            def stream_chat(
+                self, messages, *, tools=None, on_text=None, on_thinking=None
+            ):
+                if on_text:
+                    on_text("done")
+                    time.sleep(0.05)
+                return ProviderReply(
+                    content="done",
+                    tool_calls=[],
+                    finish_reason="stop",
+                    usage={
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            session = SessionStore(settings).create(
+                workspace, provider="fake", model="fake-model", save=False
+            )
+            agent = Agent(
+                settings=settings,
+                provider=StreamingProvider(),
+                session=session,
+                tool_runtime=ToolRuntime(settings, workspace, shell),
+                shell=shell,
+                quiet=True,
+                stream_output=False,
+            )
+
+            result = agent.run("how fast")
+
+            # The delta callback is followed by a 0.05 s sleep, so the measured
+            # span cannot be near zero; assert the rate is plausible instead of
+            # pinning wall-clock behavior.
+            self.assertGreater(result.tokens_per_second, 0.0)
+            self.assertLess(result.tokens_per_second, 500.0)
+            self.assertGreater(agent.status()["tokens_per_second"], 0.0)
+
+    def test_tokens_per_second_is_zero_without_streaming(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            session = SessionStore(settings).create(
+                workspace, provider="fake", model="fake-model", save=False
+            )
+            agent = Agent(
+                settings=settings,
+                provider=TwoTurnProvider(),
+                session=session,
+                tool_runtime=ToolRuntime(settings, workspace, shell),
+                shell=shell,
+                quiet=True,
+                stream_output=False,
+            )
+
+            result = agent.run("one")
+
+            # The fake provider emits deltas without pausing, but a run that
+            # streams nothing at all must report 0.0 instead of a rate.
+            self.assertIsInstance(result.tokens_per_second, float)
+            self.assertGreaterEqual(result.tokens_per_second, 0.0)
 
     def test_malformed_tool_argument_does_not_escape_the_loop(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

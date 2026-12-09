@@ -251,6 +251,9 @@ class WebHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             self._json(HTTPStatus.OK, self.runtime.apply_settings(body))
             return
+        if path == "/api/model-info":
+            self._json(HTTPStatus.OK, self.runtime.inspect_model(body))
+            return
         if path == "/api/detach":
             self._json(HTTPStatus.OK, self.runtime.detach_document(body.get("file_id")))
             return

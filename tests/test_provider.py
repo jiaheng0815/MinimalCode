@@ -858,7 +858,10 @@ class ProviderTests(unittest.TestCase):
         finally:
             provider.close()
 
-        self.assertEqual(seen_request["input"], [{"role": "user", "content": "hello"}])
+        self.assertEqual(
+            seen_request["input"],
+            [{"type": "message", "role": "user", "content": "hello"}],
+        )
 
     def test_responses_non_stream_sse_preserves_tool_calls(self) -> None:
         events = [
@@ -1423,7 +1426,58 @@ class ProviderTests(unittest.TestCase):
         request_input = seen_request["input"]
         self.assertEqual(len(request_input), 2)
         for item in request_input:
+            self.assertEqual(item.get("type"), "message")
             self.assertIsNotNone(item.get("content"))
+
+    def test_responses_input_types_message_items_for_strict_llama_cpp(self) -> None:
+        provider = OpenAICompatibleProvider(
+            name="llama",
+            config={
+                "base_url": "http://127.0.0.1:8080/v1",
+                "protocol": "openai_responses",
+                "stream": False,
+                "require_api_key": False,
+            },
+            model="local-model",
+            thinking="none",
+        )
+        try:
+            items = provider._responses_input(
+                [
+                    {"role": "system", "content": "system"},
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "answer"},
+                    {"role": "user", "content": "second"},
+                ]
+            )
+        finally:
+            provider.close()
+
+        self.assertEqual(
+            items,
+            [
+                {
+                    "type": "message",
+                    "role": "system",
+                    "content": "system",
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "first",
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "answer",
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "second",
+                },
+            ],
+        )
 
     def test_responses_output_with_a_non_string_type_is_ignored(self) -> None:
         def handler(request: httpx2.Request) -> httpx2.Response:

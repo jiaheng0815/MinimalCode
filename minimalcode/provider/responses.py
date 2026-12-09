@@ -63,7 +63,13 @@ class ResponsesProtocolMixin:
                 items.extend(responses_replay(message.get("server_tools")))
             if role == "assistant" and isinstance(message.get("tool_calls"), list):
                 if content:
-                    items.append({"role": "assistant", "content": content})
+                    items.append(
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": content,
+                        }
+                    )
                 for call in message["tool_calls"]:
                     if not isinstance(call, dict):
                         continue
@@ -83,7 +89,13 @@ class ResponsesProtocolMixin:
                 # Transport items with an empty payload are rejected by strict
                 # Responses-compatible servers; there is nothing to send.
                 continue
-            items.append({"role": role, "content": content})
+            items.append(
+                {
+                    "type": "message",
+                    "role": role,
+                    "content": content,
+                }
+            )
         return items
 
     @staticmethod

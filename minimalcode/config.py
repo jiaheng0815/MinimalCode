@@ -169,6 +169,7 @@ def _coerce_provider_values(name: str, provider: dict[str, Any]) -> dict[str, An
         "prompt_cache",
         "web_search",
         "latest_reminder",
+        "context_window_auto",
     ):
         if key in result:
             result[key] = _coerce_bool(result[key], f"provider {name!r} {key}")
@@ -738,6 +739,13 @@ def _validate_provider(name: str, provider: dict[str, Any], path: Path) -> None:
         and (not isinstance(model, str) or not model.strip())
     ):
         raise ConfigError(f"{path}: provider {name!r} model must be a string")
+    context_model = provider.get("context_window_model")
+    if context_model is not None and (
+        not isinstance(context_model, str) or not context_model.strip()
+    ):
+        raise ConfigError(
+            f"{path}: provider {name!r} context_window_model must be a string"
+        )
 
     for key in (
         "stream",
@@ -747,6 +755,7 @@ def _validate_provider(name: str, provider: dict[str, Any], path: Path) -> None:
         "prompt_cache",
         "web_search",
         "latest_reminder",
+        "context_window_auto",
     ):
         if (
             key in provider
@@ -1088,6 +1097,41 @@ class Settings:
 
     def effective_model(self, override: str | None = None) -> str:
         return override or str(self.data["model"])
+
+    def provider_has_override(self, name: str, key: str) -> bool:
+        """Return True when a provider key came from the user, not a preset.
+
+        The merged runtime view cannot distinguish a bundled context window from
+        an explicit one. The raw document can, and an in-memory provider (for
+        example ``--anthropic-env``) is wholly user supplied even when it has no
+        raw block.
+        """
+        providers = (self.raw or {}).get("providers")
+        block = providers.get(name) if isinstance(providers, dict) else None
+        defaults = DEFAULT_SETTINGS.get("providers")
+        default_block = defaults.get(name) if isinstance(defaults, dict) else None
+        if isinstance(block, dict) and key in block:
+            generated = (
+                key == "context_window" and block.get("context_window_auto") is True
+            )
+            if generated:
+                return False
+            explicitly_manual = (
+                key == "context_window" and block.get("context_window_auto") is False
+            )
+            if explicitly_manual:
+                return True
+            return not (
+                isinstance(default_block, dict)
+                and block.get(key) == default_block.get(key)
+            )
+        return not isinstance(defaults, dict) or name not in defaults
+
+    def provider_preset_value(self, name: str, key: str) -> Any:
+        """Return a bundled provider value without the user's override."""
+        defaults = DEFAULT_SETTINGS.get("providers")
+        block = defaults.get(name) if isinstance(defaults, dict) else None
+        return block.get(key) if isinstance(block, dict) else None
 
     def reminder(self, now: Any = None) -> str | None:
         """Return the `latest_reminder` content for this configuration.

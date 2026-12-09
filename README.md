@@ -39,7 +39,8 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 ### 接入与协议
 
 - **协议**：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 DeepSeek 网页版（`deepseek_web`），其他兼容供应商只需配置。Anthropic 供应商可加 `"prompt_cache": true`，把 system 提示与工具定义标记为一个缓存前缀，工具循环里每轮重发的大段静态内容按缓存读取计费；默认关闭，因为并非所有 Messages 兼容端点都接受 `cache_control`。
-- **多供应商切换**：内置 38 个供应商预设（34 家托管服务 + `ollama` / `lmstudio` / `vllm` / `ninfer` 四个本地服务），各自的 API key 走对应厂商的环境变量；交互中用 `/model 供应商/模型` 随时切换，会话历史保留。
+- **多供应商切换**：内置 39 个供应商预设（34 家托管服务 + `ollama` / `lmstudio` / `vllm` / `ninfer` / `llama` 五个本地服务），各自的 API key 走对应厂商的环境变量；交互中可用 `/model 供应商/模型`，也可直接输入 `/model <模型>` 自动识别供应商，会话历史保留。
+- **模型与上下文自动识别**：`--model`、`config set-model` 和网页设置会根据 GPT、Claude、Gemini、DeepSeek、Qwen 等模型家族选择对应预设，并自动解析模型级上下文窗口；自定义及本地接入点还可从 `/models`、Ollama `/api/show` 或 LM Studio 元数据中获取。
 - **同时使用多家 API**：一个会话只用一个聊天接入点，但其它已配置的接入点仍可各司其职。只要配置里有一个 DeepSeek API 接入点（当前对话不在它上面也行），OCR、语音识别、语音朗读和默认的独立 Search/Fetch 联网工具就由那个接入点提供；服务端联网工具、文档解析、内容安全和会话标题这类「写在请求里」的能力，仍然要求当前聊天接入点就是 `api.deepseek.com`。详见[同时使用多家 API](#同时使用多家-api)。
 - **自定义 API**：`minimalcode config add-provider` 或网页端的「自定义 API…」，写入任意 OpenAI 兼容、Anthropic 兼容或 DeepSeek 接入点。只新增 `providers.<name>`，内置预设保持不变。详见[自定义接入点](#自定义接入点)。
 
@@ -134,7 +135,7 @@ minimalcode --web --web-port 9000 --cwd D:\work\repo --provider deepseek -m deep
 
 - 侧边栏是「文件夹 / 对话」两级：先在「新建文件夹」建一个分类，再把对话移进去（对话悬停出现「移入文件夹」与「删除对话」两个按钮，文件夹标题悬停可以重命名或删除；删除文件夹只是把里面的对话放回「未分类」）。点一条对话就接着聊，点文件夹标题折叠或展开，折叠状态记在浏览器本地。文件夹与归属存在配置目录的 `webui/folders.json`，会话 JSONL 文件本身不动，所以终端里的 `--continue` 看到的还是同一份记录。
 - 「删除对话」会真的把这条会话从 `sessions/` 里删掉（不可撤销），删掉的正好是当前打开的那条时页面回到新对话状态。
-- 设置（左侧栏底部）分「模型设置」和「通用设置」两页：**API 厂家**、**API 格式**、**模型**、**API Key**，以及主题和工作目录。保存后写回 `settings.json`（只写你改动的键，`${VAR}` 占位符与内置预设保持原样），下一次请求立即生效，不用重启；关掉页面再打开也还在。
+- 设置（左侧栏底部）分「模型设置」和「通用设置」两页：**API 厂家**、**API 格式**、**模型**、**API Key**，以及主题和工作目录。模型输入框会显示识别到的供应商和上下文窗口；选择「自动识别（按模型）」后会直接写入对应供应商。保存后写回 `settings.json`（只写你改动的键，`${VAR}` 占位符与内置预设保持原样），下一次请求立即生效，不用重启；关掉页面再打开也还在。
 - 「API 厂家」列表末尾是「自定义 API…」：填一个名称（`[A-Za-z0-9][A-Za-z0-9._-]{0,31}`）和接入地址，选好格式与模型，保存后它就和内置预设一样出现在列表里并立即切换过去。远程接入点必须带 API Key，`127.0.0.1` / `localhost` 这类本地服务可以留空（会写成 `require_api_key: false`）。名称重复会被拒绝，内置预设不会被覆盖。
 - 「联网搜索」在两条路任一可用时出现：默认是任一 DeepSeek 接入点启用的 `web_tools`（本进程调用独立 Search/Fetch API，工具名是 `web_search` / `web_fetch`）；显式关闭 `web_tools` 后，当前聊天接入点若是 DeepSeek API，则可用服务端 `deepseek_web_search` / `deepseek_read_url`。「内容安全」只在当前聊天接入点是 `api.deepseek.com` 时出现，打开后发送 `safety_check.level: high`，命中风险时拒答。两者都不再可用时按钮直接隐藏，悬停提示原因，不会发出注定 400 的请求。
 - 输入框上方还有附件、OCR 与语音入口：附件走 Files API 上传，拿到的 `file_id` 随下一条消息交给模型按原始版式阅读（含文档里的图）；OCR 识别 PDF / Office / 图片里的文字后直接填进输入框；麦克风录一段话（前端自拼 16 kHz 单声道 WAV）转写成文字再发送；回答下方可以朗读。这些接口是独立的 HTTP 调用，所以当前对话换成别的厂家、而配置里仍有一个 DeepSeek API 接入点时，OCR / 语音 / 朗读照常可用（由那个接入点的 Key 与地址执行）；附件和内容安全因为要写在聊天请求里，仍然跟着当前接入点走。
@@ -159,7 +160,7 @@ minimalcode [prompt ...] [options]
 | `--no-session` | 本次运行不读写会话 |
 | `--provider <name>` | 覆盖配置中的供应商 |
 | `--anthropic-env` | 用 Claude Code 风格的 `ANTHROPIC_*` / `CLAUDE_CODE_*` 环境变量直接启动 Anthropic Messages 协议，不修改配置文件；不能与 `--provider` 同用 |
-| `-m`, `--model <id>` | 覆盖模型 |
+| `-m`, `--model <id>` | 覆盖模型；未指定 `--provider` 时按模型家族自动选择供应商和上下文窗口 |
 | `--attach <path>` | 首轮之前上传并解析该文档，`file_id` 随第一条用户消息附带；可重复。适合非交互（`-p`）运行 |
 | `--thinking <effort>` | 覆盖推理强度：`none`（关闭）、`minimal`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max` |
 | `--max-turns <n>` | 覆盖最大工具轮次（1–10000） |
@@ -190,9 +191,9 @@ minimalcode [prompt ...] [options]
 | `minimalcode init [--force]` | 创建配置目录与 `settings.json` |
 | `minimalcode config [show]` | 打印合并后的配置，敏感字段显示为 `<redacted>` |
 | `minimalcode config path` | 打印配置文件路径 |
-| `minimalcode config set-model <id>` | 写入默认模型 |
+| `minimalcode config set-model <id> [--context-window N]` | 写入默认模型；可识别供应商并自动更新上下文窗口，显式窗口则保持不变 |
 | `minimalcode config set-provider <name>` | 写入默认供应商 |
-| `minimalcode config add-provider <name> --base-url URL [--protocol P] [--model M] [--api-key-env VAR\|--api-key KEY]` | 新增一个自定义接入点并设为默认供应商 |
+| `minimalcode config add-provider <name> --base-url URL [--protocol P] [--model M] [--context-window N] [--api-key-env VAR\|--api-key KEY]` | 新增一个自定义接入点并设为默认供应商；未指定窗口时自动按模型解析 |
 | `minimalcode sessions` | 列出已保存会话（时间、ID、模型、工作区） |
 | `minimalcode shell` | 显示探测到的 shell |
 | `minimalcode sandbox` | 打印当前沙箱策略与各后端可用性 |
@@ -221,7 +222,7 @@ JSON 输出字段：
 | `/summary` | 让模型总结全部上下文并写入工作区 `AGENTS.md`；文件不存在则创建，已存在则只更新 `<!-- minimalcode:summary:start/end -->` 之间的块，其余内容原样保留 |
 | `/session` | 显示会话文件路径 |
 | `/effort [none\|minimal\|low\|medium\|high\|xhigh\|ultra\|max]` | 查看或修改本次运行的推理强度；`none` 关闭思考 |
-| `/model [供应商/模型]` | 查看当前模型和可用供应商（只列出已检测到凭据的，含免密钥的本地预设）；给出 `供应商/模型` 时切换本次会话，例如 `/model deepseek/deepseek-flash`。只切换当前会话，不写回 `settings.json` |
+| `/model [供应商/模型 \| 模型]` | 查看当前模型和可用供应商（只列出已检测到凭据的，含免密钥的本地预设）；给出 `供应商/模型` 时切换本次会话，例如 `/model deepseek/deepseek-flash`；只给模型时按模型家族自动选择供应商。只切换当前会话，不写回 `settings.json` |
 | `/status` | 显示模型、推理强度、shell、上下文、token 统计、工具列表与 MCP 服务器状态（JSON） |
 | `/mcp [refresh]` | 显示每个 MCP 服务器的状态；`refresh` 重新拉取工具列表（并重试启动失败的服务器），重建本会话的工具定义 |
 | `/attach <路径> [用途]` | 上传并解析文档（PDF / Word / PowerPoint / 图片 / 表格 / 电子书），`file_id` 随下一条消息发给模型；`rich_layout_recognition` 会把文档里的图按原位置一起交给模型 |
@@ -549,10 +550,11 @@ minimalcode config add-provider my-gateway `
 | `lmstudio` | 无需密钥 | `http://localhost:1234/v1` |
 | `vllm` | 无需密钥 | `http://localhost:8000/v1` |
 | `ninfer` | 无需密钥 | `http://localhost:8080/v1`（默认窗口 262144，`thinking: xhigh`） |
+| `llama` | 无需密钥 | `http://localhost:8080/v1`（llama.cpp Responses，默认窗口 262144，`thinking: xhigh`） |
 
-本地服务默认免密钥（`require_api_key: false`），`base_url` 指向环回地址时自动忽略系统代理。`ninfer` 预设还固定了 `context_window: 262144` 与 `thinking: xhigh`：这是该接入点的默认推理强度，`--thinking` 和交互里的 `/effort` 仍然优先，其它供应商继续用全局 `thinking`（默认 `high`）。
+本地服务默认免密钥（`require_api_key: false`），`base_url` 指向环回地址时自动忽略系统代理。`ninfer` 与 `llama` 预设还固定了 `context_window: 262144` 与 `thinking: xhigh`；`ninfer` 使用 Chat Completions，`llama` 使用 llama.cpp 的 `/v1/responses`。这是该接入点的默认推理强度，`--thinking` 和交互里的 `/effort` 仍然优先，其它供应商继续用全局 `thinking`（默认 `high`）。
 
-预设只固定端点和密钥变量名，`context_window` 保持一个保守值（`ollama` / `lmstudio` / `vllm` 为 `32768`，`ninfer` 按 262144，其余按各家公开的主推窗口填写），换到更大或更小的模型时按需在 `settings.json` 里调整。区域或套餐端点不同时（例如 MiniMax 国内站 `https://api.minimax.cn/v1`、StepFun 国际站 `https://api.stepfun.ai/v1`、火山方舟 `step_plan` 端点），覆盖 `base_url` 即可；Cohere 的兼容端点不接受 `stream_options`，所以预设里 `include_usage` 为 `false`。
+预设只固定端点和密钥变量名，`context_window` 保持一个保守值（`ollama` / `lmstudio` / `vllm` 为 `32768`，`ninfer` / `llama` 按 262144，其余按各家公开的主推窗口填写），换到更大或更小的模型时按需在 `settings.json` 里调整。区域或套餐端点不同时（例如 MiniMax 国内站 `https://api.minimax.cn/v1`、StepFun 国际站 `https://api.stepfun.ai/v1`、火山方舟 `step_plan` 端点），覆盖 `base_url` 即可；Cohere 的兼容端点不接受 `stream_options`，所以预设里 `include_usage` 为 `false`。
 
 `/model` 切换的是当前会话，不会修改 `settings.json`；要改默认值仍用 `minimalcode config set-provider` / `set-model`。切换后子代理也会继承新的供应商和模型。新供应商如果没有配置 `web_tools` / `vision`，对应的 `web_search`、`web_fetch`、`read_image` 工具会从工具列表中移除，切回带这些配置的供应商后恢复；OCR、`transcribe`、`speech` 不同，它们由任一可用的 DeepSeek 接入点提供，切换聊天供应商时不会消失。
 

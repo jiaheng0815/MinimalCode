@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from minimalcode.config import (
+    DEFAULT_SETTINGS,
     ConfigError,
     ensure_config,
     expand_env,
@@ -24,13 +25,13 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / ".MinimalCode"
             settings = load_settings(home)
-            self.assertEqual(settings.get("provider"), "deepseek")
+            self.assertEqual(settings.get("provider"), DEFAULT_SETTINGS["provider"])
             self.assertFalse(settings.source.exists())
 
             path = ensure_config(home)
             self.assertEqual(path, settings_path(home))
             created = load_settings(home, require_file=True)
-            self.assertEqual(created.get("model"), "deepseek-flash")
+            self.assertEqual(created.get("model"), DEFAULT_SETTINGS["model"])
             self.assertTrue(created.get("output.markdown_highlight"))
             self.assertEqual(created.get("output.theme"), "dark")
             self.assertFalse(created.get("sandbox.enabled"))
@@ -89,7 +90,7 @@ class ConfigTests(unittest.TestCase):
                     resolved_name, provider = settings.provider_config(name)
                     self.assertEqual(resolved_name, name)
                     self.assertEqual(provider["api_key_env"], env_name)
-            for name in ("ollama", "lmstudio", "vllm"):
+            for name in ("ollama", "lmstudio", "vllm", "ninfer", "llama"):
                 with self.subTest(name=name):
                     _, provider = settings.provider_config(name)
                     self.assertFalse(provider["require_api_key"])
@@ -217,7 +218,7 @@ class ConfigTests(unittest.TestCase):
             data = json.loads(path.read_text(encoding="utf-8"))
             path.write_bytes(b"\xef\xbb\xbf" + json.dumps(data).encode("utf-8"))
             loaded = load_settings(home, require_file=True)
-            self.assertEqual(loaded.get("model"), "deepseek-flash")
+            self.assertEqual(loaded.get("model"), DEFAULT_SETTINGS["model"])
 
     def test_non_utf8_settings_file_has_clear_error(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -449,9 +450,12 @@ class ConfigTests(unittest.TestCase):
             home = Path(temp)
             path = ensure_config(home)
             data = json.loads(path.read_text(encoding="utf-8"))
-            data["providers"]["deepseek"]["headers"] = {
-                "X-Test": "${MINIMALCODE_TEST_MISSING_VALUE}"
-            }
+            # Inject the unresolved placeholder into every bundled provider so
+            # the test does not depend on which one happens to be the default.
+            for block in data["providers"].values():
+                headers = block.get("headers")
+                if isinstance(headers, dict):
+                    headers["X-Test"] = "${MINIMALCODE_TEST_MISSING_VALUE}"
             path.write_text(json.dumps(data), encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 settings = load_settings(home, require_file=True)

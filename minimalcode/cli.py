@@ -306,6 +306,7 @@ def _management_command(argv: Sequence[str]) -> int | None:
         parser.add_argument("--model")
         parser.add_argument("--api-key-env")
         parser.add_argument("--api-key")
+        parser.add_argument("--context-window", type=int)
         args = parser.parse_args(argv[1:])
         if args.action in {"show", "path", "init"} and args.value is not None:
             parser.error(f"unexpected argument: {args.value}")
@@ -320,20 +321,64 @@ def _management_command(argv: Sequence[str]) -> int | None:
         if args.action == "set-model":
             if not args.value or not args.value.strip():
                 raise ConfigError("model ID must not be empty")
+            from .provider.catalog import (
+                configured_provider_for_prefix,
+                context_window_for_model,
+                infer_provider_name,
+                model_part,
+            )
+
             model = args.value.strip()
-            settings.data["model"] = model
-            updates: dict[str, Any] = {"model": model}
             providers = settings.data.get("providers")
-            active_name = str(settings.data.get("provider"))
-            active = providers.get(active_name) if isinstance(providers, dict) else None
-            if isinstance(active, dict) and "model" in active:
-                # A provider-level model wins over the global setting; update
-                # it too or this command would report success and change
-                # nothing about the request that is actually sent.
-                active["model"] = model
-                updates["providers"] = {active_name: {"model": model}}
+            if not isinstance(providers, dict):
+                raise ConfigError("providers must be an object")
+            current_provider = str(settings.data.get("provider"))
+            target = infer_provider_name(
+                model,
+                providers,
+                current=current_provider,
+            )
+            if target is None:
+                target = current_provider
+            if "/" in model:
+                prefix = model.split("/", 1)[0]
+                if configured_provider_for_prefix(prefix, providers):
+                    model = model_part(model, providers)
+            active = providers.get(target)
+            if not isinstance(active, dict):
+                raise ConfigError(f"provider {target!r} is not defined")
+            settings.data["provider"] = target
+            settings.data["model"] = model
+            active["model"] = model
+            updates: dict[str, Any] = {
+                "provider": target,
+                "model": model,
+                "providers": {target: {"model": model}},
+            }
+            if args.context_window is not None:
+                if args.context_window < 1:
+                    raise ConfigError("--context-window must be a positive integer")
+                active["context_window"] = args.context_window
+                active["context_window_auto"] = False
+                active["context_window_model"] = model
+                provider_update = updates["providers"][target]
+                provider_update["context_window"] = args.context_window
+                provider_update["context_window_auto"] = False
+                provider_update["context_window_model"] = model
+            else:
+                window = context_window_for_model(model, provider=target)
+                if window is not None and not settings.provider_has_override(
+                    target, "context_window"
+                ):
+                    active["context_window"] = window
+                    active["context_window_auto"] = True
+                    active["context_window_model"] = model
+                    provider_update = updates["providers"][target]
+                    provider_update["context_window"] = window
+                    provider_update["context_window_auto"] = True
+                    provider_update["context_window_model"] = model
             path = save_settings(settings, updates, args.home)
-            print(sanitize_terminal_text(f"{path}: model={model}"))
+            print(sanitize_terminal_text(f"{path}: provider={target} model={model}"))
             return 0
         if args.action == "set-provider":
             if not args.value:
@@ -363,6 +408,7 @@ def _management_command(argv: Sequence[str]) -> int | None:
             return 0
         if args.action == "add-provider":
             from .config import valid_provider_name
+            from .provider.catalog import context_window_for_model
 
             name = (args.value or "").strip()
             if not name:
@@ -384,6 +430,18 @@ def _management_command(argv: Sequence[str]) -> int | None:
             model = (args.model or "").strip()
             if model:
                 block["model"] = model
+            if args.context_window is not None:
+                if args.context_window < 1:
+                    raise ConfigError("--context-window must be a positive integer")
+                block["context_window"] = args.context_window
+                block["context_window_auto"] = False
+                block["context_window_model"] = model
+            elif model:
+                window = context_window_for_model(model, provider=name)
+                if window is not None:
+                    block["context_window"] = window
+                    block["context_window_auto"] = True
+                    block["context_window_model"] = model
             if args.api_key_env:
                 block["api_key_env"] = args.api_key_env
             if args.api_key:
@@ -811,6 +869,11 @@ def _print_usage(result: AgentResult) -> None:
     line = _format_usage(
         usage, estimated=bool(getattr(result, "usage_estimated", False))
     )
+    # Generation speed is measured from streaming time; without it (or without
+    # any completion tokens) there is nothing honest to report.
+    speed = float(getattr(result, "tokens_per_second", 0.0) or 0.0)
+    if speed > 0:
+        line += f" | {speed:.1f} tok/s"
     if line:
         print(style_activity_tag(line, sys.stderr), file=sys.stderr)
         sys.stderr.flush()
@@ -902,7 +965,7 @@ def _print_models(agent: Agent, settings: Settings) -> None:
             )
     else:
         print("no provider credentials detected")
-    print("use /model provider/model to switch")
+    print("use /model provider/model or /model <model> to switch")
 
 
 def _feature_source(
@@ -1000,20 +1063,53 @@ def _handle_model(agent: Agent, settings: Settings, text: str) -> bool:
         _print_models(agent, settings)
         return False
     if len(parts) != 2:
-        print("usage: /model [provider/model]", file=sys.stderr)
-        return False
-
-    provider_name, separator, model = parts[1].partition("/")
-    provider_name = provider_name.strip()
-    model = model.strip()
-    if not provider_name or (separator and not model):
-        print("usage: /model [provider/model]", file=sys.stderr)
+        print(
+            "usage: /model [provider/model] (or /model <model>)",
+            file=sys.stderr,
+        )
         return False
 
     providers = settings.data.get("providers")
-    config = providers.get(provider_name) if isinstance(providers, dict) else None
+    if not isinstance(providers, dict):
+        print("model switch failed: providers must be an object", file=sys.stderr)
+        return False
+    selector = parts[1].strip()
+    provider_name, separator, model = selector.partition("/")
+    provider_name = provider_name.strip()
+    model = model.strip()
+    from .provider.catalog import (
+        configured_provider_for_prefix,
+        infer_provider_name,
+    )
+
+    if separator and provider_name:
+        aliased = configured_provider_for_prefix(provider_name, providers)
+        if aliased is not None:
+            provider_name = aliased
+    if not separator and provider_name not in providers:
+        inferred = infer_provider_name(
+            provider_name,
+            providers,
+            current=agent.provider.name,
+        )
+        if inferred is None:
+            print(
+                f"model switch failed: cannot infer provider for "
+                f"{sanitize_terminal_text(provider_name)}",
+                file=sys.stderr,
+            )
+            return False
+        provider_name, model, separator = inferred, provider_name, "/"
+    elif not provider_name or (separator and not model):
+        print(
+            "usage: /model [provider/model] (or /model <model>)",
+            file=sys.stderr,
+        )
+        return False
+
+    config = providers.get(provider_name)
     if not isinstance(config, dict):
-        available = ", ".join(sorted(providers)) if isinstance(providers, dict) else ""
+        available = ", ".join(sorted(providers))
         message = f"unknown provider: {sanitize_terminal_text(provider_name)}"
         if available:
             message += f" (available: {sanitize_terminal_text(available)})"
@@ -1049,6 +1145,7 @@ def _handle_model(agent: Agent, settings: Settings, text: str) -> bool:
     print(
         "model: "
         f"{sanitize_terminal_text(name)}/{sanitize_terminal_text(resolved_model)}"
+        f" | context {agent.provider.context_window:,}"
     )
     return True
 
@@ -1176,6 +1273,7 @@ def _run_once(agent: Agent, args: argparse.Namespace, prompt: str) -> int:
             "usage": result.run_usage,
             "session_usage": result.usage,
             "usage_estimated": result.usage_estimated,
+            "tokens_per_second": result.tokens_per_second,
             "session": str(agent.session.path) if agent.session.path else None,
         }
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))

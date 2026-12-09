@@ -657,6 +657,7 @@ class ResponsesServerToolTests(unittest.TestCase):
         )
         self.assertEqual(items[0]["type"], "web_search_call")
         self.assertEqual(items[0]["signature"], "sig-1")
+        self.assertEqual(items[-1]["type"], "message")
         self.assertEqual(items[-1]["role"], "assistant")
 
 

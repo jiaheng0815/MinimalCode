@@ -24,7 +24,13 @@ from minimalcode.cli import (
     _standard_stream_is_pipe,
     run,
 )
-from minimalcode.config import EFFORT_LEVELS, ConfigError, ensure_config, load_settings
+from minimalcode.config import (
+    DEFAULT_SETTINGS,
+    EFFORT_LEVELS,
+    ConfigError,
+    ensure_config,
+    load_settings,
+)
 from minimalcode.provider import ProviderError, ProviderReply
 from minimalcode.session import SessionStore
 
@@ -81,6 +87,29 @@ class UsagePrintTests(unittest.TestCase):
         with redirect_stderr(stderr):
             _print_usage(result)
         self.assertEqual(stderr.getvalue(), "")
+
+    def test_token_speed_is_appended_when_measured(self) -> None:
+        result = AgentResult(
+            text="done",
+            completed=True,
+            run_usage={"completion_tokens": 5, "total_tokens": 10},
+            tokens_per_second=12.5,
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            _print_usage(result)
+        self.assertIn("12.5 tok/s", stderr.getvalue())
+
+    def test_token_speed_is_omitted_when_unmeasured(self) -> None:
+        result = AgentResult(
+            text="done",
+            completed=True,
+            run_usage={"completion_tokens": 5, "total_tokens": 10},
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            _print_usage(result)
+        self.assertNotIn("tok/s", stderr.getvalue())
 
 
 class StubVisionClient:
@@ -423,6 +452,32 @@ class CliTests(unittest.TestCase):
                 "new-model",
             )
 
+    def test_config_set_model_infers_provider_and_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / ".MinimalCode"
+            ensure_config(home)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    run(
+                        [
+                            "config",
+                            "set-model",
+                            "gpt-4.1",
+                            "--home",
+                            str(home),
+                        ]
+                    ),
+                    0,
+                )
+            settings = load_settings(home, require_file=True)
+            self.assertEqual(settings.get("provider"), "openai")
+            self.assertEqual(settings.get("model"), "gpt-4.1")
+            block = settings.data["providers"]["openai"]
+            self.assertEqual(block["model"], "gpt-4.1")
+            self.assertEqual(block["context_window"], 1_047_576)
+            self.assertIs(block["context_window_auto"], True)
+            self.assertEqual(block["context_window_model"], "gpt-4.1")
+
     def test_config_add_provider_defines_and_selects_an_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / ".MinimalCode"
@@ -453,6 +508,31 @@ class CliTests(unittest.TestCase):
             self.assertEqual(block["base_url"], "https://gateway.example.com/v1")
             self.assertEqual(block["protocol"], "openai_chat")
             self.assertEqual(block["api_key_env"], "MY_GATEWAY_KEY")
+
+    def test_config_add_provider_derives_a_known_model_window(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / ".MinimalCode"
+            ensure_config(home)
+            with redirect_stdout(io.StringIO()):
+                run(
+                    [
+                        "config",
+                        "add-provider",
+                        "gateway",
+                        "--base-url",
+                        "https://gateway.example.com/v1",
+                        "--model",
+                        "gpt-4.1",
+                        "--api-key",
+                        "secret",
+                        "--home",
+                        str(home),
+                    ]
+                )
+            block = load_settings(home, require_file=True).data["providers"]["gateway"]
+            self.assertEqual(block["context_window"], 1_047_576)
+            self.assertIs(block["context_window_auto"], True)
+            self.assertEqual(block["context_window_model"], "gpt-4.1")
 
     def test_config_add_provider_refuses_a_duplicate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -646,8 +726,58 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rows[0]["provider"], "openai")
             self.assertEqual(rows[0]["model"], "gpt-test")
             persisted = load_settings(home, require_file=True)
-            self.assertEqual(persisted.get("provider"), "deepseek")
-            self.assertEqual(persisted.get("model"), "deepseek-flash")
+            self.assertEqual(persisted.get("provider"), DEFAULT_SETTINGS["provider"])
+            self.assertEqual(persisted.get("model"), DEFAULT_SETTINGS["model"])
+
+            stub.provider.close()
+            for client in (stub.tools.web_client, stub.tools.vision_client):
+                if client is not None:
+                    client.close()
+
+    def test_interactive_bare_model_infers_its_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home = root / ".MinimalCode"
+            workspace = root / "workspace"
+            workspace.mkdir()
+            ensure_config(home)
+            settings = load_settings(home, require_file=True)
+            store = SessionStore(settings)
+            stub = StubAgent(workspace)
+            args = argparse.Namespace(
+                no_session=True,
+                max_turns=None,
+                quiet=True,
+                json_output=False,
+                no_highlight=False,
+            )
+            answers = iter(["/model gpt-test", "/exit"])
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                patch.dict(
+                    os.environ,
+                    {"OPENAI_API_KEY": "test-key"},
+                    clear=False,
+                ),
+                patch("builtins.input", lambda prompt="": next(answers)),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                code = _interactive(
+                    stub,
+                    args,
+                    settings,
+                    store,
+                    "fake",
+                    "fake-model",
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(stub.provider.name, "openai", stderr.getvalue())
+            self.assertEqual(stub.provider.model, "gpt-test")
+            self.assertIn("model: openai/gpt-test", stdout.getvalue())
+            self.assertEqual(stderr.getvalue(), "")
 
             stub.provider.close()
             for client in (stub.tools.web_client, stub.tools.vision_client):
@@ -684,10 +814,17 @@ class CliTests(unittest.TestCase):
 
             self.assertEqual(code, 0)
             output = stdout.getvalue()
-            # One hosted provider with a key plus the four keyless local presets.
-            self.assertIn("providers with detected credentials (5):", output)
+            keyless = sum(
+                provider.get("require_api_key") is False
+                for provider in settings.data["providers"].values()
+            )
+            # One hosted provider with a key plus every keyless local preset.
+            self.assertIn(
+                f"providers with detected credentials ({keyless + 1}):",
+                output,
+            )
             self.assertIn("openai  -  OPENAI_API_KEY (set)", output)
-            self.assertEqual(output.count("no key required"), 4)
+            self.assertEqual(output.count("no key required"), keyless)
             self.assertNotIn("deepseek", output)
             self.assertNotIn("ANTHROPIC_API_KEY", output)
             self.assertEqual(stderr.getvalue(), "")

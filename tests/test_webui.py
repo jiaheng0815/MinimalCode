@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from minimalcode.config import load_settings
+from minimalcode.config import DEFAULT_SETTINGS, load_settings
 from minimalcode.errors import ConfigError
 from minimalcode.provider import ProviderReply, ToolCall
 from minimalcode.webui import create_server, serve
@@ -324,10 +324,77 @@ class RuntimeTests(WebUiCase):
         names = [item["name"] for item in state["providers"]]
         self.assertIn("deepseek", names)
         self.assertIn("ollama", names)
-        self.assertEqual(state["provider"], "deepseek")
+        self.assertEqual(state["provider"], DEFAULT_SETTINGS["provider"])
         self.assertEqual(state["protocol"], "openai_responses")
         self.assertIn("anthropic_messages", state["protocols"])
         self.assertEqual(state["workspace"], str(self.workspace.resolve()))
+
+    def test_model_inspection_infers_the_provider_and_context(self) -> None:
+        state = self.runtime().inspect_model(
+            {
+                "model": "gpt-4.1",
+                "auto_provider": True,
+            }
+        )
+        self.assertEqual(state["provider"], "openai")
+        self.assertEqual(state["context_window"], 1_047_576)
+        self.assertEqual(state["source"], "catalog")
+
+    def test_model_inspection_can_read_custom_endpoint_metadata(self) -> None:
+        runtime = self.runtime()
+        with patch(
+            "minimalcode.webui.runtime.fetch_model_context",
+            return_value=65_536,
+        ) as fetch:
+            state = runtime.inspect_model(
+                {
+                    "custom": True,
+                    "name": "gateway",
+                    "base_url": "https://gateway.example.com/v1",
+                    "api_key": "secret",
+                    "model": "house-model",
+                }
+            )
+        self.assertEqual(state["provider"], "gateway")
+        self.assertEqual(state["context_window"], 65_536)
+        self.assertEqual(state["source"], "remote")
+        fetch.assert_called_once()
+
+    def test_local_model_inspection_prefers_the_server_context(self) -> None:
+        runtime = self.runtime(provider="llama")
+        with patch(
+            "minimalcode.webui.runtime.fetch_model_context",
+            return_value=262_144,
+        ) as fetch:
+            state = runtime.inspect_model(
+                {
+                    "provider": "llama",
+                    "model": "qwen3-coder",
+                }
+            )
+        self.assertEqual(state["provider"], "llama")
+        self.assertEqual(state["context_window"], 262_144)
+        self.assertEqual(state["source"], "remote")
+        fetch.assert_called_once()
+
+    def test_automatic_provider_selection_persists_model_and_context(self) -> None:
+        runtime = self.runtime()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False):
+            state = runtime.apply_settings(
+                {
+                    "auto_provider": True,
+                    "model": "gemini-2.5-pro",
+                    "fetch_context": False,
+                }
+            )
+        self.assertEqual(state["provider"], "google")
+        self.assertEqual(state["model"], "gemini-2.5-pro")
+        self.assertEqual(state["context_window"], 1_048_576)
+        block = self.settings_file()["providers"]["google"]
+        self.assertEqual(block["model"], "gemini-2.5-pro")
+        self.assertEqual(block["context_window"], 1_048_576)
+        self.assertIs(block["context_window_auto"], True)
+        self.assertEqual(block["context_window_model"], "gemini-2.5-pro")
 
     def test_initial_thinking_is_stripped_and_forwarded(self) -> None:
         cases = (
@@ -952,9 +1019,14 @@ class RuntimeTests(WebUiCase):
         self.assertFalse(deepseek["ocr"])
 
     def test_safety_does_not_follow_a_provider_switch(self) -> None:
-        runtime = self.runtime()
-        self.assertTrue(runtime.set_safety(True)["safety"])
-        state = runtime.apply_settings({"provider": "ollama"})
+        import os
+
+        # The content-safety review rides on the DeepSeek API, so it can only
+        # be switched on while deepseek is the selected provider.
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}):
+            runtime = self.runtime(provider="deepseek")
+            self.assertTrue(runtime.set_safety(True)["safety"])
+            state = runtime.apply_settings({"provider": "ollama"})
         self.assertFalse(state["safety"])
         self.assertFalse(state["deepseek"]["active"])
 
@@ -1073,6 +1145,7 @@ class HttpTests(WebUiCase):
             'id="custom-fields"',
             'id="base-url-input"',
             'id="provider-name-input"',
+            'id="model-hint"',
         ):
             self.assertIn(fragment, page)
         status, css = self.request("GET", "/app.css")
@@ -1084,6 +1157,7 @@ class HttpTests(WebUiCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/api/chat", script)
         self.assertIn(b"CUSTOM_PROVIDER", script)
+        self.assertIn(b"AUTO_PROVIDER", script)
         self.assertIn(b"function insertPromptNewline", script)
         self.assertIn(b"setRangeText", script)
         self.assertIn(b"event.ctrlKey", script)
@@ -1257,6 +1331,17 @@ class HttpTests(WebUiCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["provider"], "ollama")
         self.assertEqual(self.settings_file()["provider"], "ollama")
+
+    def test_model_info_endpoint_returns_the_inferred_window(self) -> None:
+        status, body = self.request(
+            "POST",
+            "/api/model-info",
+            {"model": "claude-sonnet-4", "auto_provider": True},
+        )
+        self.assertEqual(status, 200)
+        state = json.loads(body)
+        self.assertEqual(state["provider"], "anthropic")
+        self.assertEqual(state["context_window"], 200_000)
 
     def test_sessions_thinking_and_session_routes(self) -> None:
         with patch("minimalcode.webui.runtime.create_provider", fake_create_provider):

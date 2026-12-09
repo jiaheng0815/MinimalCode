@@ -1,5 +1,26 @@
 # 更新日志
 
+## Unreleased
+
+### 新增
+
+- 模型 ID 可自动映射到对应供应商：`--model`、`config set-model`、交互式 `/model <模型>` 和网页设置使用同一套规则；未知网关模型仍保留在当前供应商。
+- 上下文窗口会按模型自动解析，并在模型变化时重新计算。网页与内置目录之外，还会读取 OpenAI 兼容 `/models`、Ollama `/api/show` 和 LM Studio `/api/v0/models` 的元数据。
+- 网页新增「自动识别（按模型）」和模型信息提示；`/api/model-info` 只做解析，不变更配置。
+- 新增 `llama` 本地预设，使用 llama.cpp 的 `/v1/responses`。
+
+### 修复
+
+- Responses 输入中的 system/user/assistant 消息现在都显式携带 `type: "message"`，修复 llama.cpp 多轮对话返回 `Cannot determine type of 'item'` 的 400 错误。
+
+### 配置
+
+- 新增可选的 `context_window` / `context_window_auto` 标记；显式窗口优先，自动值可在后续换模型时更新。`config add-provider` 和 `config set-model` 新增 `--context-window`。
+
+### 测试
+
+- 新增模型家族推断、上下文目录、远端元数据解析、自动供应商持久化、网页接口和命令行回归测试。
+
 ## 1.13.0 - 2026-12-03
 
 把默认 Agent 提示词收敛为执行契约，并针对 Windows Computer Use 的热路径做了系统性性能优化。
