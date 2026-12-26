@@ -827,4 +827,14 @@ minimalcode/
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)，Copyright 2026 jiaheng0815。
+自 1.14.0 起，本项目使用自定义的 [MinimalCode Open License 1.0（MCOL-1.0）](LICENSE)，Copyright 2026 jiaheng0815，SPDX 标识为 `LicenseRef-MinimalCode-1.0`；1.0.0–1.13.0 仍保持 Apache License 2.0。
+
+MCOL-1.0 是宽松的开源式许可：允许使用、修改、再分发和商业使用，保留版权与许可声明并注明变更，专利授权与终止条款和 Apache 2.0 一致。它另外明确了与本项目直接相关的几件事：
+
+- 你运行本工具得到的模型输出、会话记录与生成文件归你所有，许可方不主张任何权利；
+- 供应商 API、密钥和模型服务受你与服务商之间的条款约束，本许可不授予相关权利；
+- 工具会执行命令、修改文件、控制应用，沙箱与确认规则只是可配置的保护措施，运行什么由你负责；
+- “MinimalCode” 名称与标识不随代码授权，不得用于暗示官方背书；
+- 按“现状”提供，不含任何担保。
+
+这是为本项目定制的许可，不是 OSI 认证许可，GitHub 也不会自动把它识别为已知许可证；完整条款以 [LICENSE](LICENSE) 为准。

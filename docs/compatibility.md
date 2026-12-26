@@ -28,7 +28,7 @@ keys. Each version links to its own section.
 
 | Version | Kind | What it means when upgrading |
 |---|---|---|
-| [1.14.0](#what-1140-added) | added, changed, fixed, removed | Top-level multi-vendor `web_tools`; `llama` / `basalt` presets; home-only `defaults.json` / `models.json` / `search.json` defaults (no packaged config JSON); terminal history and completion; Computer Use `wait` and element scrolling; MCP alias, Windows command resolution, and `inherit_env`; `--web` and `deepseek_web` removed. |
+| [1.14.0](#what-1140-added) | added, changed, fixed, removed | Top-level multi-vendor `web_tools`; `llama` / `basalt` presets; home-only `defaults.json` / `models.json` / `search.json` defaults (no packaged config JSON); license changed to the MinimalCode Open License 1.0; terminal history and completion; Computer Use `wait` and element scrolling; MCP alias, Windows command resolution, and `inherit_env`; `--web` and `deepseek_web` removed. |
 | [1.13.0](#what-1130-changed) | added, changed | Execution-first prompt; faster persistent Computer Use worker; lightweight action refreshes; `move` and `screenshot` arguments. |
 | [1.12.0](#what-1120-added) | added | Windows Computer Use: the opt-in `computer` tool, `computer_use` package, screenshot vision recognition, UI Automation observation, and simulated input. |
 | [1.11.3](#what-1113-fixed) | fixed | Hardening only: malformed input, protocol replay, web-runtime switching, modified-Enter handling. |
@@ -103,6 +103,15 @@ command repairs a stale block.
   `settings.json` overrides everything. The generated `settings.json` template
   no longer duplicates providers or web tools. Existing full settings files
   keep working unchanged.
+- The license changes from Apache License 2.0 to the custom MinimalCode Open
+  License 1.0 (MCOL-1.0, SPDX `LicenseRef-MinimalCode-1.0`) starting with
+  1.14.0; `pyproject.toml` declares that identifier. Releases 1.0.0 through
+  1.13.0 keep Apache-2.0. The new text keeps the permissive grant, patent
+  grant, attribution duties, and warranty and liability terms, and adds
+  project-specific scope: model output and session files belong to the user,
+  provider API terms remain separate, command execution is the user's
+  responsibility, and the `MinimalCode` mark is not licensed for endorsement.
+
 ## What 1.14.0 fixed
 
 - The legacy singular `mcp.server` block is normalized into `mcp.servers`

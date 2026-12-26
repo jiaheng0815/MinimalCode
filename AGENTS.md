@@ -5,6 +5,7 @@
 - Every tool that executes generated input must remain workspace-aware.
 - Keep `minimalcode/{tools,sandbox,provider,highlight}/__init__.py` limited to stable `__all__` re-exports; do not add compatibility shims for internal names. Import internals from the submodule that defines them; `docs/architecture.md` records module ownership.
 - Configuration JSON lives only in the config home (`defaults.json`, `models.json`, `search.json`, `settings.json`), never in the package; built-in bootstrap defaults are Python literals in `minimalcode/builtin_defaults.py`. `init` seeds editable copies into the home, and CI asserts the built wheel ships no config JSON.
+- `LICENSE` is the custom MinimalCode Open License 1.0 (MCOL-1.0), declared in `pyproject.toml` as `LicenseRef-MinimalCode-1.0`; it applies from 1.14.0 onward and earlier releases stay Apache-2.0. A license change touches `LICENSE`, `pyproject.toml`, `README.md`, `docs/compatibility.md`, and `CHANGELOG.md` together.
 - Add a regression test for every tool-loop, shell-selection, session, or provider protocol change.
 - Before reporting completion, run the same checks as CI (Ubuntu, Windows, and macOS 15 Intel on 3.11–3.13):
   - `python -m unittest discover -s tests -v`

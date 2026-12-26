@@ -7,7 +7,7 @@ name = "minimalcode"
 dynamic = ["version"]
 description = "An execution-first coding agent with Windows Computer Use, MCP, and multi-provider APIs"
 readme = "README.md"
-license = "Apache-2.0"
+license = "LicenseRef-MinimalCode-1.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.14"
 keywords = ["coding-agent", "cli", "terminal", "computer-use", "gui", "openai", "anthropic", "deepseek", "openai-compatible", "multi-provider", "mcp"]
