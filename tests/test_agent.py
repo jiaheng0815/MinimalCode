@@ -977,7 +977,7 @@ class AgentTests(unittest.TestCase):
             )
             self.assertTrue(agent.status()["usage_estimated"])
 
-    def test_tokens_per_second_measures_streaming_time(self) -> None:
+    def test_tokens_per_second_measures_model_request_time(self) -> None:
         class StreamingProvider(FakeProvider):
             thinking = "high"
 
@@ -1019,15 +1019,17 @@ class AgentTests(unittest.TestCase):
 
             result = agent.run("how fast")
 
-            # The delta callback is followed by a 0.05 s sleep, so the measured
-            # span cannot be near zero; assert the rate is plausible instead of
-            # pinning wall-clock behavior.
+            # The provider holds the request open for 0.05 s after the delta,
+            # so the measured request time cannot be near zero; assert a
+            # plausible rate instead of pinning wall-clock behavior.
             self.assertGreater(result.tokens_per_second, 0.0)
             self.assertLess(result.tokens_per_second, 500.0)
             self.assertGreater(agent.status()["tokens_per_second"], 0.0)
 
     def test_a_fast_stream_still_reports_a_speed(self) -> None:
         class FastProvider(FakeProvider):
+            thinking = "high"
+
             def stream_chat(
                 self, messages, *, tools=None, on_text=None, on_thinking=None
             ):
@@ -1065,18 +1067,88 @@ class AgentTests(unittest.TestCase):
 
             result = agent.run("how fast")
 
-            # Windows ``time.monotonic`` ticks at 15.625 ms, so a stream that
+            # Windows ``time.monotonic`` ticks at 15.625 ms, so a request that
             # finishes inside one tick would measure 0 s and report 0 tok/s
-            # unless the span comes from the fine-grained ``perf_counter``
-            # clock. A delta without any pause must still produce a rate.
+            # unless the duration comes from the fine-grained ``perf_counter``
+            # clock. A fast response must still produce a rate.
             self.assertGreater(result.tokens_per_second, 0.0)
             self.assertEqual(
                 result.tokens_per_second,
-                agent._stream_tokens / agent._stream_seconds,
+                agent.status()["tokens_per_second"],
             )
 
-    def test_tokens_per_second_is_zero_without_streaming(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
+    def test_tool_only_rounds_do_not_inflate_tokens_per_second(self) -> None:
+        class FakeClock:
+            def __init__(self) -> None:
+                self.now = 0.0
+
+            def perf_counter(self) -> float:
+                return self.now
+
+        class ToolLoopProvider(FakeProvider):
+            thinking = "high"
+
+            def __init__(self, clock: FakeClock) -> None:
+                self.name = "fake"
+                self.model = "fake-model"
+                self.context_window = 100_000
+                self.clock = clock
+                self.turn = 0
+
+            def stream_chat(
+                self, messages, *, tools=None, on_text=None, on_thinking=None
+            ):
+                self.turn += 1
+                if self.turn <= 3:
+                    # A tool-call-only turn produces completion tokens without
+                    # any text or reasoning delta. Its request time must still
+                    # be paired with those tokens instead of piling them onto
+                    # the next visible stream and inflating the rate.
+                    self.clock.now += 2.0
+                    return ProviderReply(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id=f"call_{self.turn}",
+                                name="write",
+                                arguments=json.dumps(
+                                    {
+                                        "path": f"tool-{self.turn}.txt",
+                                        "content": "ok\n",
+                                    }
+                                ),
+                            )
+                        ],
+                        finish_reason="tool_calls",
+                        usage={
+                            "prompt_tokens": 10,
+                            "completion_tokens": 100,
+                            "total_tokens": 110,
+                        },
+                    )
+                self.clock.now += 1.0
+                if on_text:
+                    on_text("done")
+                self.clock.now += 1.0
+                return ProviderReply(
+                    content="done",
+                    tool_calls=[],
+                    finish_reason="stop",
+                    usage={
+                        "prompt_tokens": 10,
+                        "completion_tokens": 20,
+                        "total_tokens": 30,
+                    },
+                )
+
+            def complete_text(self, messages) -> str:
+                return "summary"
+
+        clock = FakeClock()
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("minimalcode.agent.time", clock),
+        ):
             root = Path(temp)
             workspace = root / "workspace"
             workspace.mkdir()
@@ -1087,7 +1159,7 @@ class AgentTests(unittest.TestCase):
             )
             agent = Agent(
                 settings=settings,
-                provider=TwoTurnProvider(),
+                provider=ToolLoopProvider(clock),
                 session=session,
                 tool_runtime=ToolRuntime(settings, workspace, shell),
                 shell=shell,
@@ -1095,12 +1167,105 @@ class AgentTests(unittest.TestCase):
                 stream_output=False,
             )
 
-            result = agent.run("one")
+            result = agent.run("do the work")
 
-            # The fake provider emits deltas without pausing, but a run that
-            # streams nothing at all must report 0.0 instead of a rate.
-            self.assertIsInstance(result.tokens_per_second, float)
-            self.assertGreaterEqual(result.tokens_per_second, 0.0)
+        self.assertEqual(result.turns, 4)
+        self.assertEqual(result.run_usage["completion_tokens"], 320)
+        self.assertAlmostEqual(result.tokens_per_second, 40.0)
+        self.assertEqual(agent.status()["tokens_per_second"], result.tokens_per_second)
+
+    def test_non_streaming_response_uses_full_request_time(self) -> None:
+        class FakeClock:
+            def __init__(self) -> None:
+                self.now = 0.0
+
+            def perf_counter(self) -> float:
+                return self.now
+
+        class NonStreamingProvider(FakeProvider):
+            def __init__(self, clock: FakeClock) -> None:
+                self.name = "fake"
+                self.model = "fake-model"
+                self.context_window = 100_000
+                self.clock = clock
+
+            def stream_chat(
+                self, messages, *, tools=None, on_text=None, on_thinking=None
+            ):
+                # A non-streaming provider invokes the callback once after the
+                # full response has arrived. Timing only that callback would
+                # measure ~0 s and report an absurdly high rate.
+                self.clock.now += 3.0
+                if on_text:
+                    on_text("done")
+                return ProviderReply(
+                    content="done",
+                    tool_calls=[],
+                    finish_reason="stop",
+                    usage={
+                        "prompt_tokens": 10,
+                        "completion_tokens": 15,
+                        "total_tokens": 25,
+                    },
+                )
+
+        clock = FakeClock()
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("minimalcode.agent.time", clock),
+        ):
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            session = SessionStore(settings).create(
+                workspace, provider="fake", model="fake-model", save=False
+            )
+            agent = Agent(
+                settings=settings,
+                provider=NonStreamingProvider(clock),
+                session=session,
+                tool_runtime=ToolRuntime(settings, workspace, shell),
+                shell=shell,
+                quiet=True,
+                stream_output=False,
+            )
+
+            result = agent.run("how fast")
+
+        self.assertAlmostEqual(result.tokens_per_second, 5.0)
+
+    def test_tokens_per_second_is_zero_without_elapsed_time(self) -> None:
+        class FakeClock:
+            def perf_counter(self) -> float:
+                return 0.0
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("minimalcode.agent.time", FakeClock()),
+        ):
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            session = SessionStore(settings).create(
+                workspace, provider="fake", model="fake-model", save=False
+            )
+            agent = Agent(
+                settings=settings,
+                provider=FakeProvider(),
+                session=session,
+                tool_runtime=ToolRuntime(settings, workspace, shell),
+                shell=shell,
+                quiet=True,
+                stream_output=False,
+            )
+
+            result = agent.run("how fast")
+
+        self.assertEqual(result.tokens_per_second, 0.0)
 
     def test_malformed_tool_argument_does_not_escape_the_loop(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

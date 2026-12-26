@@ -291,8 +291,10 @@ class AgentResult:
     # True when at least one turn in this run had no provider-reported usage and
     # the numbers came from ``estimate_tokens`` instead.
     usage_estimated: bool = False
-    # Completion tokens produced per second of streaming time in this run.
-    # Zero when nothing was generated or no streaming time was measured.
+    # Completion tokens produced per second of model request time in this run.
+    # Each main-loop request contributes both its duration and its completion
+    # tokens, so tool-only and non-streaming turns cannot inflate the rate.
+    # Zero when nothing was generated or no request time was measured.
     tokens_per_second: float = 0.0
 
 
@@ -444,13 +446,12 @@ class Agent:
             "cached_tokens": 0,
             "reasoning_tokens": 0,
         }
-        # Generation-speed bookkeeping: ``_stream_seconds`` accumulates the time
-        # between the first answer/reasoning delta of a turn and the last one,
-        # excluding tool execution and thinking time. ``_stream_tokens`` holds
-        # the completion tokens produced during those spans.
-        self._stream_seconds = 0.0
-        self._stream_tokens = 0
-        self._stream_started: float | None = None
+        # Generation-speed bookkeeping: every main-loop ``stream_chat`` request
+        # contributes its wall-clock duration and completion tokens together.
+        # Tool execution, local orchestration, and compaction requests are
+        # outside these counters, so every counted token has matching time.
+        self._generation_seconds = 0.0
+        self._generation_tokens = 0
         # Documents uploaded by `/attach` wait here until the next user message
         # carries them; a `file_id` has no meaning outside a user turn.
         self.pending_attachments: list[dict[str, Any]] = []
@@ -558,9 +559,9 @@ class Agent:
             self.total_usage[key] += int(normalized.get(key, 0))
         if update_prompt_state:
             self.last_prompt_tokens = int(normalized.get("prompt_tokens", 0))
-            # Completion tokens of this turn belong to the generation spans the
-            # delta callbacks just timed.
-            self._stream_tokens += int(normalized.get("completion_tokens", 0))
+            # Completion tokens of this turn belong to the request duration
+            # measured around ``stream_chat``.
+            self._generation_tokens += int(normalized.get("completion_tokens", 0))
         if estimated:
             self.estimated_turns += 1
         self.session.append_usage(normalized)
@@ -596,26 +597,10 @@ class Agent:
         if self._thinking_renderer.finish() and self._highlighter is not None:
             self._highlighter.note_external_newline()
 
-    def _note_stream_activity(self) -> None:
-        """Mark a delta as part of an active generation span.
-
-        The clock starts on the first answer or reasoning delta and stops at
-        ``_finish_delta``: prompt processing and tool execution are excluded so
-        the speed reflects streaming, not the whole turn.
-
-        ``perf_counter`` rather than ``monotonic``: on Windows, Python's
-        ``monotonic`` ticks at 15.625 ms (GetTickCount64), so a fast stream
-        would measure as 0 s and report 0 tok/s.
-        """
-        if self._stream_started is None:
-            self._stream_started = time.perf_counter()
-
     def _write_delta(self, text: str) -> None:
         # Close the reasoning block first, so the answer never continues on the
         # styled line the reasoning was written to.
         self._close_thinking()
-        if text:
-            self._note_stream_activity()
         if self.stream_output:
             if self._highlighter is not None:
                 self._highlighter.feed(text)
@@ -627,15 +612,10 @@ class Agent:
 
     def _write_thinking(self, text: str) -> None:
         """Render one reasoning delta in the six-level heading style."""
-        if text:
-            self._note_stream_activity()
         if self._thinking_renderer is not None:
             self._thinking_renderer.feed(text)
 
     def _finish_delta(self) -> None:
-        if self._stream_started is not None:
-            self._stream_seconds += time.perf_counter() - self._stream_started
-            self._stream_started = None
         self._close_thinking()
         if self._highlighter is not None:
             self._highlighter.finish()
@@ -909,9 +889,8 @@ class Agent:
         self._repair_history()
         usage_before = dict(self.total_usage)
         estimated_before = self.estimated_turns
-        self._stream_seconds = 0.0
-        self._stream_tokens = 0
-        self._stream_started = None
+        self._generation_seconds = 0.0
+        self._generation_tokens = 0
         reminder = self._reminder_message()
         if reminder is not None:
             self.session.append_message(reminder)
@@ -944,6 +923,7 @@ class Agent:
             self._begin_round()
             messages = self._messages()
             self._prompt_session_count = len(self.session.messages)
+            generation_started = time.perf_counter()
             try:
                 # `on_server_tool` is only passed to a provider that reports
                 # server-side web tool blocks; a stand-in provider (tests, a
@@ -957,10 +937,16 @@ class Agent:
                     stream_kwargs["on_server_tool"] = self._server_tool
                 reply = self.provider.stream_chat(messages, **stream_kwargs)
             finally:
+                # ``perf_counter`` because Windows ``monotonic`` ticks at
+                # 15.625 ms; a fast request would measure 0 s and report
+                # 0 tok/s. Measure before terminal renderer cleanup so only
+                # model time is counted.
+                generation_seconds = time.perf_counter() - generation_started
                 self._finish_delta()
             _validate_tool_call_ids(reply.tool_calls)
             if reply.title:
                 self.session.set_title(reply.title)
+            self._generation_seconds += generation_seconds
             self._accumulate_usage(reply.usage, messages, reply.content)
             if reply.content or reply.tool_calls:
                 self.session.append_message(reply.as_message())
@@ -1040,11 +1026,6 @@ class Agent:
             self._clawd.turn_end()
         else:
             self._clawd.turn_failed()
-        # Close a span the provider never finished, so an interrupted stream
-        # still contributes its time instead of leaking into the next run.
-        if self._stream_started is not None:
-            self._stream_seconds += time.perf_counter() - self._stream_started
-            self._stream_started = None
         return AgentResult(
             text=final_text,
             completed=final_completed,
@@ -1055,11 +1036,7 @@ class Agent:
             },
             turns=turn,
             usage_estimated=self.estimated_turns > estimated_before,
-            tokens_per_second=(
-                self._stream_tokens / self._stream_seconds
-                if self._stream_seconds > 0 and self._stream_tokens > 0
-                else 0.0
-            ),
+            tokens_per_second=self._tokens_per_second(),
         )
 
     def _report_incomplete(
@@ -1315,9 +1292,8 @@ class Agent:
         self.estimated_turns = 0
         self._system_prompt = None
         self.total_usage = dict.fromkeys(self.total_usage, 0)
-        self._stream_seconds = 0.0
-        self._stream_tokens = 0
-        self._stream_started = None
+        self._generation_seconds = 0.0
+        self._generation_tokens = 0
         self._clawd.retarget(session.session_id, session.cwd)
         self._clawd.session_start()
 
@@ -1371,6 +1347,12 @@ class Agent:
         except (OSError, TypeError, ValueError):
             pass
 
+    def _tokens_per_second(self) -> float:
+        """Return completion tokens per second across this run's model requests."""
+        if self._generation_seconds <= 0 or self._generation_tokens <= 0:
+            return 0.0
+        return self._generation_tokens / self._generation_seconds
+
     def status(self) -> dict[str, Any]:
         summary = getattr(self.tools, "sandbox_summary", None)
         mcp_summary = getattr(getattr(self.tools, "mcp", None), "summary", None)
@@ -1385,11 +1367,7 @@ class Agent:
             "context_window": self.provider.context_window,
             "usage": dict(self.total_usage),
             "usage_estimated": self.estimated_turns > 0,
-            "tokens_per_second": (
-                self._stream_tokens / self._stream_seconds
-                if self._stream_seconds > 0 and self._stream_tokens > 0
-                else 0.0
-            ),
+            "tokens_per_second": self._tokens_per_second(),
             "read_only": getattr(self.tools, "read_only", False),
             "tools": sorted(self._allowed_tools() or ()),
             "sandbox": summary() if callable(summary) else {"enabled": False},

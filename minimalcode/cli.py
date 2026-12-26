@@ -872,8 +872,9 @@ def _print_usage(result: AgentResult) -> None:
     line = _format_usage(
         usage, estimated=bool(getattr(result, "usage_estimated", False))
     )
-    # Generation speed is measured from streaming time; without it (or without
-    # any completion tokens) there is nothing honest to report.
+    # Generation speed is completion tokens over model request time; without a
+    # measured duration (or without completion tokens) there is nothing honest
+    # to report.
     speed = float(getattr(result, "tokens_per_second", 0.0) or 0.0)
     if speed > 0:
         line += f" | {speed:.1f} tok/s"
