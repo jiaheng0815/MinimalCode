@@ -4,6 +4,7 @@
 
 ### 移除
 
+- 这是 1.x 系列首次包含破坏兼容的移除项：下列 CLI 参数、公开包、协议与预设不再存在；引用已移除协议或预设的 `settings.json` 会被校验拒绝。
 - 移除本地网页界面：`--web`、`--web-host`、`--web-port` 与 `minimalcode/webui/` 包（含 `webui/assets/*` 与 `tests/test_webui.py`）。终端行为不受影响。
 - 移除 `deepseek_web` 协议：删除 `deepseek-web` 预设、`provider/deepseek_web.py`、随包的 proof-of-work wasm、可选依赖 `minimalcode[deepseek-web]` 与相关测试；支持的协议只剩 `openai_chat`、`openai_responses`、`anthropic_messages`。
 
@@ -23,7 +24,7 @@
 - `deepseek` 与 `deepseek-anthropic` 预设的 `server_tools.enabled` 默认改为 `true`（`web_search` / `read_url` 单独可关），旧的「服务端工具是错误路径」启动提示已静默。
 - 顶层 `thinking` 默认值由 `high` 改为 `max`；`ninfer` / `llama` / `basalt` 预设仍以 `thinking: xhigh` 覆盖，显式 `--thinking` 和交互式 `/effort` 继续优先。
 - 默认配置拆分并移出项目包：`defaults.json` 只保留核心设置，39 个供应商预设移到 `models.json`，联网厂商移到 `search.json`；项目包内不再包含任何配置 JSON，`minimalcode init` 会把这三份可编辑文件写到配置目录（`~/.MinimalCode/`），`settings.json` 模板不再复制这些内容。
-- 许可证从 Apache License 2.0 改为自定义的 MinimalCode Open License 1.0（MCOL-1.0，SPDX `LicenseRef-MinimalCode-1.0`），自 1.14.0 起生效；1.0.0–1.13.0 仍为 Apache-2.0。许可拆分并重构：
+- 许可证从 Apache License 2.0 改为自定义的 MinimalCode Open License 1.0（MCOL-1.0，SPDX `LicenseRef-MinimalCode-1.0`，非 OSI 认证），自 1.14.0 起生效；1.0.0–1.13.0 仍为 Apache-2.0。许可拆分并重构：
   - 第 4 条把署名、标注修改、附许可证与 NOTICE 写成**授权条件**：任一条件不满足，该次分发即在授权之外，许可自动终止，无需通知与等待期；
   - 第 9 条区分可补救与不可补救：首次一般遗漏可在知情后 30 天内补救并书面通知（效力追溯）；故意删除或隐藏声明、修改版冒充原版、知情后继续分发、重复违反属于严重违约，只能书面同意恢复；
   - 新增第 10 条救济（停止侵害与下架、删除/召回、实际损失或侵权获利或合理许可费/法定赔偿、律师费与公证费等合理开支）；
@@ -44,7 +45,7 @@
 
 - 新增可选的 `context_window` / `context_window_auto` 标记；显式窗口优先，自动值可在后续换模型时更新。`config add-provider` 和 `config set-model` 新增 `--context-window`。
 - `config add-provider --context-window N` 可以不带 `--model` 单独固定窗口；只有同时给出 `--model` 时才写入 `context_window_model`。
-- 配置目录新增可编辑的 `defaults.json`（核心设置）、`models.json`（`providers`）与 `search.json`（`web_tools`）；启动时先使用 `minimalcode/builtin_defaults.py` 的内置兜底，再用配置目录中的这三份 JSON 覆盖，最后合并 `settings.json`。缺失或损坏会明确报错，旧配置无需迁移。
+- 配置目录新增可编辑的 `defaults.json`（核心设置）、`models.json`（`providers`）与 `search.json`（`web_tools`）；启动时先使用 `minimalcode/builtin_defaults.py` 的内置兜底，再用配置目录中的这三份 JSON 覆盖，最后合并 `settings.json`。缺失的默认文件会回落到内置兜底，首次正常运行会在 `settings.json` 不存在时自动生成最小模板并补齐缺失的默认文件；已存在的文件若无法读取、不是合法 JSON 或顶层不是对象则明确报错。旧配置无需迁移。
 
 ### 测试
 
@@ -204,7 +205,7 @@
 ### 新增
 
 - 多家 API 同时使用：新增 `deepseek.feature_source(settings, active)`，在配置里找出提供 DeepSeek 专属能力的接入点（当前供应商是 DeepSeek API 时就是它自己，否则按 `deepseek` → `deepseek-anthropic` → 其它供应商名的顺序，跳过 `${VAR}` 未展开或缺少必需 Key 的块）。OCR、语音识别、朗读与独立 Search/Fetch API 由这个接入点的地址与 Key 执行，所以当前对话换成 OpenAI、Ollama 或自定义网关时这些工具仍然在；服务端工具、文档、内容安全、会话标题写在聊天请求里，仍然要求当前接入点本身是 `api.deepseek.com`。`features()` 因此拆成 `available`（有 DeepSeek 接入点）与 `active`（当前对话在它上面），并新增 `provider` 与 `active_reason`。CLI（启动、`/model` 切换）与网页端共用同一套判定。
-- 自定义 API：新增 `minimalcode config add-provider <name> --base-url URL [--protocol P] [--model M] [--api-key-env VAR|--api-key KEY]`，以及网页端「模型设置 → API 厂家 → 自定义 API…」（名称 + 接入地址 + 格式 + 模型 + Key）。两者都只新增 `providers.<name>`，内置预设不被覆盖，名称按 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` 校验，重复即报错；远程接入点要求 Key，`127.0.0.1` / `localhost` 可留空并写入 `require_api_key: false`。网页端 `POST /api/settings` 新增 `custom`、`name`、`base_url` 三个字段。
+- 自定义 API：新增 `minimalcode config add-provider <name> --base-url URL [--protocol P] [--model M] [--api-key-env VAR|--api-key KEY]`，以及网页端「模型设置 → API 厂家 → 自定义 API…」（名称 + 接入地址 + 格式 + 模型 + Key）。两者都只新增 `providers.<name>`，内置预设不被覆盖，名称按 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` 校验，重复即报错。网页端自定义 API 对远程接入点要求 Key，`127.0.0.1` / `localhost` 可留空并写入 `require_api_key: false`；CLI `config add-provider` 不自动写入该键，无密钥端点需手写 `require_api_key: false`（网页端已在 1.14.0 移除）。网页端 `POST /api/settings` 新增 `custom`、`name`、`base_url` 三个字段。
 - 思考进入上下文：Chat 协议现在把本轮推理累积到 `ProviderReply.reasoning`，带 `tool_calls` 的助手消息以 `reasoning_content` 存进会话并在下一次请求回传（DeepSeek 的要求）；没有工具调用的回答仍然不保留，`_chat_messages` 也会把旧会话里残留的 `reasoning_content` 从已结束的回答上摘掉。Anthropic Messages 的 `signature` 回传逻辑不变。
 - 网页：厂家下拉框标出可提供 DeepSeek 能力的接入点，末尾新增「自定义 API…」；设置面板多出名称与接入地址两个输入框，保存前在服务端校验。
 

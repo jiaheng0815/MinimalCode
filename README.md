@@ -56,7 +56,7 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 
 - **联网工具**：`web_search` / `web_fetch` 由顶层 `web_tools` 独立配置，与聊天模型分开；`provider` 取 `"auto"` 或某个厂商名，`providers` 里为 DeepSeek、Tavily、Brave、Serper、Exa、Bocha、Jina、SearXNG 或自定义 REST 端点保存端点、密钥与上限。`auto` 优先选择已配置的 DeepSeek，其次选择有可用 Key 的其它厂商。聊天接入点是 DeepSeek API 且选用 DeepSeek 搜索时，自动改用服务端自带的免费 `deepseek_web_search` / `deepseek_read_url`；其它厂商聊天使用 DeepSeek 搜索时走按成功请求计费的独立 Search/Fetch API。
 - **搜索质量**：结果按 `rerank_score` 排序后去重，镜像页只保留分数最高的一份；`min_rerank_score` 可过滤低质结果；`web_search` 的 query 支持 `site:`、`-site:`、`-词`、`"精确短语"`、`lang:zh,en`、`after:`、`before:` 等搜索语法。
-- **文件与语音**（DeepSeek 工具 API）：`ocr` 逐页识别 PDF / Word / PowerPoint / 图片；`transcribe` 把音频转写成文字（语音输入）；`speech` 把文本合成为音频写入工作区（语音输出）；`/attach` 上传文档拿 `file_id`，随下一条消息交给模型按原始版式阅读（含文档里的图）；`/listen` 转写后直接作为消息发送，`/say` 朗读指定文本或上一条回答。图像、OCR、语音与网页四个客户端共用一套代理与重试策略。这些接口按页 / 按音频秒 / 按字符计费，所以**不做自动重试**，超限文件在离开本机前就被拒绝。
+- **文件与语音**（DeepSeek 工具 API）：`ocr` 逐页识别 PDF / Word / PowerPoint / 图片；`transcribe` 把音频转写成文字（语音输入）；`speech` 把文本合成为音频写入工作区（语音输出）；`/attach` 上传文档拿 `file_id`，随下一条消息交给模型按原始版式阅读（含文档里的图）；`/listen` 转写后直接作为消息发送，`/say` 朗读指定文本或上一条回答。图像、网页与模型客户端共用一套代理与连接重试策略；OCR、语音与文档接口沿用同一套代理配置，但因按页 / 按音频秒 / 按字符计费，**不做自动重试**，超限文件在离开本机前就被拒绝。
 - **图像理解**：`read_image` 交给供应商 `vision` 配置指向的任意 OpenAI 兼容端点，格式按文件内容判断（JPEG / PNG / GIF / WebP）；交互模式下空回车可以直接读取剪贴板里的图片。详见[图像理解](#图像理解)。
 - **Computer Use**：Windows 下可选择观察并控制已打开的应用窗口。UIA 使用持久工作进程并复用元素句柄；鼠标移动/点击/滚轮使用单批绝对坐标事件，Unicode 文本和快捷键批量发送。动作后默认只刷新无障碍状态，截图与视觉识别按需开启；`wait` 可以等待异步界面文本出现，`scroll` 可以直接滚动到无障碍元素，缩放截图会同时返回原窗口坐标比例。默认关闭。
 
@@ -93,7 +93,7 @@ pipx install .
 minimalcode init
 ```
 
-`init` 会在配置目录写入 `defaults.json`、`models.json`、`search.json`、`settings.json` 并创建 `sessions/`。所有配置 JSON 都只保存在配置目录，项目包内不再携带；首次正常运行如果发现配置缺失，也会自动生成，因此这一步是可选的。
+`init` 会在配置目录写入 `defaults.json`、`models.json`、`search.json`、`settings.json` 并创建 `sessions/`。所有配置 JSON 都只保存在配置目录，项目包内不再携带。首次正常运行如果发现 `settings.json` 不存在，会自动生成一份只固定 `provider` / `model` 的最小 `settings.json`，并补齐缺失的 `defaults.json`、`models.json`、`search.json`，因此 `init` 是可选的；之后若这三份默认文件缺失，会回落到内置 Python 默认值，若无法读取、不是合法 JSON 或顶层不是对象则明确报错。
 
 要求 Python 3.11–3.13。安装 `ripgrep`（`rg`）是可选的，但会让 `grep` / `find` 更快，并获得更完整的 ripgrep 语义。
 
@@ -428,7 +428,7 @@ Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用�
 - `max_tokens` 仅 Anthropic Messages 使用，默认 `8192`。官方 Anthropic API 要求该字段；`thinking` 的 `budget_tokens` 会按 `thinking` 等级映射，并保证小于 `max_tokens`。
 - `prompt_cache: true` 只对 Anthropic Messages 生效：给 system 提示与工具定义打一个 `cache_control` 缓存断点，长工具循环里这段静态前缀按缓存读取计费。默认关闭，因为部分兼容端点不接受该字段。
 - 其他兼容供应商沿用同一结构，替换 `base_url`、模型和密钥环境变量即可；不想手写 JSON 时用[自定义接入点](#自定义接入点)。
-- 代理：供应商、顶层 `web_tools`、`vision` 默认沿用环境变量与系统代理设置。`base_url` 指向环回地址（`127.0.0.1`、`::1`、`localhost`）时自动忽略代理，否则本机运行的 Ollama、vLLM 或测试服务器会被 Clash 之类的代理劫走；需要强制时可在对应配置块里写 `"trust_env": true|false`。显式传入自建 transport 时默认不读环境代理，避免代理映射覆盖注入的连接。
+- 代理：供应商、顶层 `web_tools`、`vision` 默认沿用环境变量与系统代理设置。`base_url` 指向本机（`127.0.0.0/8` 环回地址，含 `127.0.0.1`、数字与缩写 IPv4 写法；`::1`；`localhost` / `*.localhost` / `localhost.`；以及 `0.0.0.0`）时自动忽略代理，否则本机运行的 Ollama、vLLM 或测试服务器会被 Clash 之类的代理劫走；需要强制时可在对应配置块里写 `"trust_env": true|false`。显式传入自建 transport 时默认不读环境代理，避免代理映射覆盖注入的连接。
 
 ### 同时使用多家 API
 
@@ -485,7 +485,7 @@ minimalcode config add-provider my-gateway `
 
 - `--protocol` 默认 `openai_chat`，可选 `openai_responses`、`anthropic_messages`；`--model` 同时写进顶层 `model`。
 - 名称按 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` 校验，重名直接报错——内置预设不会被覆盖，其余键也不会被改动。
-- `--api-key-env` 与 `--api-key` 二选一；不需要密钥的本地端点可在 `settings.json` 里手写 `require_api_key: false`。
+- `--api-key-env` 与 `--api-key` 二选一。`config add-provider` 不会自动写入 `require_api_key`；不需要密钥的本地端点需在生成的 `providers.<name>` 块（或 `settings.json`）里手写 `require_api_key: false`，否则 `/model` 不会把它列为可用供应商。
 - `--context-window N` 可单独固定窗口；与 `--model` 同用时写入 `context_window_auto: false` 和 `context_window_model`。省略该选项时，已知模型家族会自动推导 `context_window` 并标记 `context_window_auto: true`。
 - 定义好之后用 `--provider my-gateway` 或 `/model my-gateway/<模型>` 切换。
 
@@ -779,6 +779,8 @@ minimalcode/
 └── errors.py        # 统一异常类型
 ```
 
+顶层另有 `benchmarks/`（基准任务、`coding_suite.py` 与 `deepseek_responses.py`）、`scripts/`（`sbom.py` 等发布辅助脚本）、`tests/`（`unittest` 回归测试）与 `main.py`（旧入口）。
+
 四个包的 `__all__` 是唯一公开接口（`tools`、`sandbox`、`provider`、`highlight`）。0.7.0 起不再为拆分前的模块级名字提供回退；私有 helper 从定义它的子模块导入，详见 [docs/compatibility.md](docs/compatibility.md)。
 
 请求链路：CLI → 配置与 shell 探测 → 会话加载/创建 → 供应商流式请求 → 工具调用与执行 → 结果追加到 JSONL → 下一轮模型请求 → 最终文本或 JSON。每次运行只有一个常驻主进程和一个复用的 HTTP 连接池，没有守护进程、嵌入式数据库或后台服务（`shell` 工具会按需启动子进程）。更多细节见 [docs/architecture.md](docs/architecture.md)。
@@ -787,18 +789,18 @@ minimalcode/
 
 - [docs/architecture.md](docs/architecture.md)：请求链路、模块职责与性能取舍。
 - [docs/configuration.md](docs/configuration.md)：全部配置字段、默认值与安全边界。
-- [docs/compatibility.md](docs/compatibility.md)：1.0 兼容承诺、公开面定义，以及 0.6 → 0.7 的导入与 patch 迁移对照表。
+- [docs/compatibility.md](docs/compatibility.md)：1.x 兼容承诺与 1.14.0 移除项、公开面定义，以及 0.6 → 0.7 的导入与 patch 迁移对照表。
 - [CHANGELOG.md](CHANGELOG.md)：逐版本的新增、修复与行为变化；每个版本的发布说明见 [.github/releases](.github/releases)。
 
 ## 升级指南
 
-1.x 内保持向后兼容：没有删除公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema，所以升级通常只是重装一次（`python -m pip install -e .` 或 `pipx upgrade`），已有的 `settings.json` 与 `sessions/` 继续可用，不必重跑 `minimalcode init`。
+除 1.14.0 的明确移除项外，1.x 系列保持向后兼容：没有删除公开 `__all__` 名字、CLI 参数、配置键、JSON 输出字段、会话格式或工具 schema。1.14.0 移除了本地网页界面（`--web`、`--web-host`、`--web-port` 与 `minimalcode.webui`）和 `deepseek_web` 协议（`deepseek-web` 预设）。不依赖这些已移除功能时，升级通常只是重装一次（`python -m pip install -e .` 或 `pipx upgrade`），已有的 `settings.json` 与 `sessions/` 继续可用，不必重跑 `minimalcode init`。
 
 下面只列**升级后可能察觉到的行为变化**，按从新到旧排列；逐版本明细见 [docs/compatibility.md](docs/compatibility.md)，逐条修复见 [CHANGELOG.md](CHANGELOG.md)。
 
 | 版本 | 升级时留意 |
 |---|---|
-| 1.14.0 | 移除 `--web` 网页界面与 `deepseek_web` 协议；`web_tools` 移到顶层并按厂商配置，DeepSeek 聊天 + DeepSeek 搜索自动用服务端免费工具，其它聊天用 DeepSeek 搜索按次计费；新增 `llama` / `basalt` 本地预设，顶层 `thinking` 默认改为 `max`；配置 JSON 不再随项目/包发布，全部改为配置目录里的 `defaults.json` / `models.json` / `search.json` / `settings.json`；交互输入新增持久历史与补全；Computer Use 新增 `wait` 与按元素滚动；修复 MCP 的 `mcp.server` 别名、Windows `.cmd` 命令解析与 `inherit_env`。 |
+| 1.14.0 | **许可证从 Apache-2.0 改为自定义的 MCOL-1.0（非 OSI 认证；1.0.0–1.13.0 仍为 Apache-2.0）**；移除本地网页界面（`--web`、`--web-host`、`--web-port` 与 `minimalcode.webui`）和 `deepseek_web` 协议（`deepseek-web` 预设），其中使用 `deepseek-web` 预设或 `deepseek_web` 协议的 `settings.json` 需先迁移；`web_tools` 移到顶层并按厂商配置，DeepSeek 聊天 + DeepSeek 搜索自动用服务端免费工具，其它聊天用 DeepSeek 搜索按次计费；新增 `llama` / `basalt` 本地预设，顶层 `thinking` 默认改为 `max`；配置 JSON 不再随项目/包发布，改为配置目录里的 `defaults.json` / `models.json` / `search.json` / `settings.json`；交互输入新增持久历史与补全；Computer Use 新增 `wait` 与按元素滚动；修复 MCP 的 `mcp.server` 别名、Windows `.cmd` 命令解析与 `inherit_env`。 |
 | 1.13.0 | 默认提示词改为纯执行契约；Computer Use 动作刷新默认不截图，`settle_ms` 默认改为 80 ms，并新增 `move` 与 `screenshot`。显式写出的旧配置继续生效。 |
 | 1.12.0 | 新增默认关闭的 Windows `computer` 工具；只有显式开启 `computer_use.enabled` 才会出现。现有配置与会话无需迁移。 |
 | 1.11.3 | 纯可靠性修复：坏 JSON / 坏会话的容错与运行时切换失败回滚。直接升级。 |
@@ -813,7 +815,7 @@ minimalcode/
 | 1.6.0 | 新增 `mcp.servers`；没有 `mcp` 块时不启动任何进程或线程。 |
 | ≤ 1.5.4 | 逐版本都是新增能力或缺陷修复，不需要改动配置。 |
 
-两个例外值得单独看：
+另外两点值得单独看：
 
 - **`tools.allow` 是白名单时**，新版本新增的工具不会被自动放行。升级后如果发现某个工具消失，先看 `tools.allow` 里有没有它的名字（`--read-only` 的预设列表同理）。
 - **0.6 → 0.7 拆包**是唯一一次导入路径变化：`minimalcode.{tools,sandbox,provider,highlight}` 现在只导出各自 `__all__` 中的名字，私有 helper 改从实现模块导入，`unittest.mock.patch` 的目标要指向实际查找该名字的模块。完整对照表见 [docs/compatibility.md](docs/compatibility.md#import-migration)。

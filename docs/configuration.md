@@ -9,7 +9,12 @@ installed package: `defaults.json` (core settings), `models.json` (provider
 presets), `search.json` (web-tools vendors), and `settings.json` (user
 overrides). `minimalcode init` seeds the first three from the built-in Python
 bootstrap defaults in `minimalcode/builtin_defaults.py`; home files override
-those fallbacks, and `settings.json` overrides everything.
+those fallbacks, and `settings.json` overrides everything. When `defaults.json`,
+`models.json`, or `search.json` is missing, its values fall back to the
+built-in defaults; an existing file that cannot be read, is not valid JSON, or
+is not an object raises `ConfigError`. On the first normal run, if
+`settings.json` is absent, MinimalCode creates it with the resolved `provider`
+and `model` and seeds any missing default files.
 
 ## Contents
 
@@ -500,7 +505,7 @@ neither: the next user turn does not need them, and some servers reject a stale
 | `model` | no | Provider-specific default model; overrides the top-level model for this provider |
 | `api_key_env` | no | Environment variable containing the API key |
 | `api_key` | no | Inline API key; prefer an environment variable |
-| `require_api_key` | no | Defaults to true when `api_key_env` is set; set `false` explicitly for a keyless endpoint |
+| `require_api_key` | no | Defaults to true when `api_key_env` is set; `config add-provider` does not write it, so set `false` explicitly for a keyless endpoint |
 | `thinking` | no | Default reasoning effort for this provider (`EFFORT_LEVELS`); `--thinking` and `/effort` still win |
 | `context_window` | no | Token window sent to compaction. A user value wins; otherwise a known model window is selected automatically |
 | `context_window_auto` | no | Marks a generated `context_window` so a later model change can recompute it; `false` marks a pinned value |
@@ -540,8 +545,11 @@ request, so they require the **chat** provider's `base_url` to be
 overwrites a bundled preset. `--protocol` defaults to `openai_chat`, `--model`
 also becomes the default model, and the credential comes from `--api-key-env`
 or `--api-key`. `--context-window N` pins a window; otherwise a recognized
-model family supplies one automatically. Editing `providers.<name>` by hand
-stays supported; nothing else in the file changes.
+model family supplies one automatically. `config add-provider` does not set
+`require_api_key`; for a keyless local endpoint add `"require_api_key": false`
+to the block, otherwise `/model` does not list it as an available provider.
+Editing `providers.<name>` by hand stays supported; nothing else in the file
+changes.
 
 ### Model recognition and context discovery
 
@@ -608,8 +616,10 @@ back to 1 s). Retry notices go to the tool activity stream, so `--quiet` and `--
 stay silent.
 
 Proxies: environment and system proxy settings apply to remote `base_url`
-values. A loopback `base_url` (`127.0.0.1`, `::1`, `localhost`) ignores them
-unconditionally, because routing a local provider through a proxy always fails —
+values. A local `base_url` (`127.0.0.0/8` loopback addresses including
+`127.0.0.1` in numeric or abbreviated IPv4 forms, `::1`, `localhost` /
+`*.localhost` / `localhost.`, or `0.0.0.0`) ignores them unconditionally,
+because routing a local provider through a proxy always fails —
 a stopped Clash or corporate proxy answers 502 and a running one has no route
 back to the caller's loopback interface. Set `trust_env` explicitly (per provider,
 a `web_tools.providers.<name>` block, or `vision`) when a target needs the

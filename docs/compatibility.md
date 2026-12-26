@@ -5,20 +5,21 @@ Applies to MinimalCode 1.14.0.
 The public API of a package is the set of names in its `__all__`. Everything
 else is internal and may move between releases.
 
-Since 1.7.0 no `__all__` name, CLI flag, configuration key, JSON output field,
-session format, or import path had been removed (1.0 – 1.6.0 kept the same
-promise; the per-version sections below record anything that moved) until the
-local web UI and the `deepseek_web` protocol were removed in 1.14.0:
-`--web`, `--web-host`, `--web-port`, the `minimalcode.webui` package, the
-`deepseek-web` preset, and the `deepseek_web` protocol value are gone. The
+Every 1.x release through 1.13.0 kept all `__all__` names, CLI flags,
+configuration keys, JSON output fields, session formats, and import paths, and
+the per-version sections below record anything that moved. The deliberate
+exception is 1.14.0, which removed the local web UI (`--web`, `--web-host`,
+`--web-port`, and the `minimalcode.webui` package) and the `deepseek_web`
+protocol (`deepseek-web` preset and `protocol: "deepseek_web"`). The
 0.6 → 0.7 migration still describes the current public surface
 (`minimalcode.httpclient`, `minimalcode.clipboard`, `minimalcode.mcp`,
 `minimalcode.media`, and `minimalcode.computer_use` are new modules, not renamed
 ones). Existing names remain valid: new tools join `tools.allow` (and the
 read-only set only when safe), new settings blocks are optional, and a
-`settings.json` written for 1.6.0 keeps loading. Effective defaults that changed
-are listed below so an explicitly configured value can preserve the older
-behavior.
+`settings.json` written for any earlier release keeps loading unless it uses
+the removed `deepseek-web` preset or `deepseek_web` protocol. Effective defaults
+that changed are listed below so an explicitly configured value can preserve
+the older behavior.
 
 ## Version index
 
@@ -28,7 +29,7 @@ keys. Each version links to its own section.
 
 | Version | Kind | What it means when upgrading |
 |---|---|---|
-| [1.14.0](#what-1140-added) | added, changed, fixed, removed | Top-level multi-vendor `web_tools`; `llama` / `basalt` presets; home-only `defaults.json` / `models.json` / `search.json` defaults (no packaged config JSON); license changed to the MinimalCode Open License 1.0; terminal history and completion; Computer Use `wait` and element scrolling; MCP alias, Windows command resolution, and `inherit_env`; `--web` and `deepseek_web` removed. |
+| [1.14.0](#what-1140-added) | added, changed, fixed, removed | Top-level multi-vendor `web_tools`; `llama` / `basalt` presets; home-only `defaults.json` / `models.json` / `search.json` defaults (no packaged config JSON); license changed from Apache-2.0 to the custom, non-OSI MinimalCode Open License 1.0; terminal history and completion; Computer Use `wait` and element scrolling; MCP alias, Windows command resolution, and `inherit_env`; `--web` and `deepseek_web` removed. |
 | [1.13.0](#what-1130-changed) | added, changed | Execution-first prompt; faster persistent Computer Use worker; lightweight action refreshes; `move` and `screenshot` arguments. |
 | [1.12.0](#what-1120-added) | added | Windows Computer Use: the opt-in `computer` tool, `computer_use` package, screenshot vision recognition, UI Automation observation, and simulated input. |
 | [1.11.3](#what-1113-fixed) | fixed | Hardening only: malformed input, protocol replay, web-runtime switching, modified-Enter handling. |
@@ -100,15 +101,20 @@ command repairs a stale block.
   `search.json` holds the top-level `web_tools` vendors. `minimalcode init`
   seeds all three from the built-in Python bootstrap literals; the package no
   longer ships any config JSON. Home files override those fallbacks and
-  `settings.json` overrides everything. The generated `settings.json` template
-  no longer duplicates providers or web tools. Existing full settings files
-  keep working unchanged.
+  `settings.json` overrides everything. A missing home default file falls back
+  to the built-in literal; an existing unreadable or malformed file raises
+  `ConfigError`. The first normal run creates `settings.json` with `provider`
+  and `model` when it is absent and seeds any missing default files. The
+  generated `settings.json` template no longer duplicates providers or web
+  tools. Existing full settings files keep working unchanged unless they use
+  the removed `deepseek-web` preset or `deepseek_web` protocol.
 - The license changes from Apache License 2.0 to the custom MinimalCode Open
   License 1.0 (MCOL-1.0, SPDX `LicenseRef-MinimalCode-1.0`) starting with
   1.14.0; `pyproject.toml` declares that identifier and ships `LICENSE`,
   `NOTICE`, `TERMS.md`, and `CLA.md` in the wheel. Releases 1.0.0 through
-  1.13.0 keep Apache-2.0. The new text keeps the permissive grant and patent
-  grant, and changes the architecture of the license:
+  1.13.0 keep Apache-2.0. The new text keeps a broad copyright and patent
+  grant, conditions it on Section 4, and changes the architecture of the
+  license (it is not an OSI-approved license):
   - Section 4 states the attribution, modification-marking, license-copy, and
     NOTICE duties as conditions of the grant; a distribution that misses one is
     outside the grant, and permission for it ends automatically at the moment
@@ -298,6 +304,11 @@ command repairs a stale block.
 - `POST /api/settings` accepts `custom`, `name`, and `base_url`, which define a
   new provider block from the page; `WebRuntime.describe()` reports a per
   provider `deepseek` flag and the new capability fields.
+- The page's custom-API form required a key for a non-loopback endpoint and
+  wrote `require_api_key: false` for a keyless loopback endpoint.
+  `config add-provider` enforced neither: it accepted an omitted key and did
+  not write `require_api_key`, so a keyless CLI-defined endpoint needs
+  `require_api_key: false` written by hand.
 - A "自定义 API…" entry and two extra inputs in the web settings dialog.
 - Optional `reasoning_content` on a Chat tool-call assistant message in the
   JSONL session; readers that ignore unknown keys can skip it.
