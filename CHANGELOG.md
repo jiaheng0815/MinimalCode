@@ -23,7 +23,7 @@
 - `deepseek` 与 `deepseek-anthropic` 预设的 `server_tools.enabled` 默认改为 `true`（`web_search` / `read_url` 单独可关），旧的「服务端工具是错误路径」启动提示已静默。
 - 顶层 `thinking` 默认值由 `high` 改为 `max`；`ninfer` / `llama` / `basalt` 预设仍以 `thinking: xhigh` 覆盖，显式 `--thinking` 和交互式 `/effort` 继续优先。
 - 默认配置拆分并移出项目包：`defaults.json` 只保留核心设置，39 个供应商预设移到 `models.json`，联网厂商移到 `search.json`；项目包内不再包含任何配置 JSON，`minimalcode init` 会把这三份可编辑文件写到配置目录（`~/.MinimalCode/`），`settings.json` 模板不再复制这些内容。
-- 许可证从 Apache License 2.0 改为自定义的 MinimalCode Open License 1.0（MCOL-1.0，SPDX `LicenseRef-MinimalCode-1.0`），自 1.14.0 起生效；1.0.0–1.13.0 仍为 Apache-2.0。新许可保留原有的宽松授权、专利授权、署名义务与免责/责任限制，并明确：模型输出与会话文件归用户所有，供应商 API 条款独立，命令执行由用户负责，`MinimalCode` 名称不随代码授权。
+- 许可证从 Apache License 2.0 改为自定义的 MinimalCode Open License 1.0（MCOL-1.0，SPDX `LicenseRef-MinimalCode-1.0`），自 1.14.0 起生效；1.0.0–1.13.0 仍为 Apache-2.0。新许可保留原有的宽松授权、专利授权、署名义务与免责/责任限制，并明确：模型输出与会话文件归用户所有，供应商 API 条款独立，命令执行由用户负责；不设商标条款，项目名称可自由使用。
 
 ### 修复
 

@@ -109,8 +109,8 @@ command repairs a stale block.
   1.13.0 keep Apache-2.0. The new text keeps the permissive grant, patent
   grant, attribution duties, and warranty and liability terms, and adds
   project-specific scope: model output and session files belong to the user,
-  provider API terms remain separate, command execution is the user's
-  responsibility, and the `MinimalCode` mark is not licensed for endorsement.
+  provider API terms remain separate, and command execution is the user's
+  responsibility. It has no trademark clause.
 
 ## What 1.14.0 fixed
 
