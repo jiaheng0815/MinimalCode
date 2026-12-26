@@ -7,11 +7,11 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
-from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .builtin_defaults import CORE_DEFAULTS, DEFAULT_MODELS, DEFAULT_SEARCH
 from .errors import ConfigError
 from .sandbox import NETWORK_POLICIES, SANDBOX_BACKENDS
 
@@ -29,13 +29,34 @@ EFFORT_LEVELS = (
     "max",
 )
 SETTINGS_FILENAME = "settings.json"
+DEFAULTS_FILENAME = "defaults.json"
+MODELS_FILENAME = "models.json"
+SEARCH_FILENAME = "search.json"
 # Values accepted by the `latest_reminder` platform field and the `safety_check`
 # level. Duplicated here rather than imported from `reminder.py` because that
 # module imports this one.
 REMINDER_PLATFORMS = frozenset({"App", "Web"})
 SAFETY_LEVELS = frozenset({"low", "high"})
-DEFAULT_SETTINGS: dict[str, Any] = json.loads(
-    files("minimalcode").joinpath("defaults.json").read_text(encoding="utf-8")
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+# The editable JSON files live in the config home: ``defaults.json`` (core),
+# ``models.json`` (provider presets), ``search.json`` (web-tools vendors), and
+# ``settings.json`` (user overrides). These Python literals are only the
+# bootstrap fallback when a home file is missing; the merged view is still the
+# single ``DEFAULT_SETTINGS`` mapping the rest of the code reads.
+DEFAULT_SETTINGS: dict[str, Any] = _deep_merge(
+    _deep_merge(CORE_DEFAULTS, DEFAULT_MODELS),
+    DEFAULT_SEARCH,
 )
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -61,14 +82,59 @@ def settings_path(home: str | Path | None = None) -> Path:
     return home_dir(home) / SETTINGS_FILENAME
 
 
-def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    result = copy.deepcopy(base)
-    for key, value in override.items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _deep_merge(result[key], value)
-        else:
-            result[key] = copy.deepcopy(value)
-    return result
+def _read_default_override(path: Path) -> dict[str, Any] | None:
+    """Read one optional config-home defaults file (``defaults.json`` etc.)."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: top-level value must be an object")
+    return data
+
+
+def defaults_for_home(home: str | Path | None = None) -> dict[str, Any]:
+    """Return built-in defaults overlaid with the config-home JSON files."""
+    root = home_dir(home)
+    defaults = copy.deepcopy(DEFAULT_SETTINGS)
+    for filename in (DEFAULTS_FILENAME, MODELS_FILENAME, SEARCH_FILENAME):
+        override = _read_default_override(root / filename)
+        if override is None:
+            continue
+        try:
+            defaults = _deep_merge(defaults, override)
+        except RecursionError as exc:
+            raise ConfigError(
+                f"{root / filename}: defaults nesting is too deep"
+            ) from exc
+    return defaults
+
+
+def _normalize_mcp_alias(data: dict[str, Any]) -> dict[str, Any]:
+    """Accept ``mcp.server`` as an alias for ``mcp.servers``.
+
+    Some early handwritten settings used the singular key; it was ignored
+    silently, so those servers never started. Merge it into ``servers`` (which
+    wins on a name clash) and keep an invalid value visible to validation.
+    """
+    mcp = data.get("mcp")
+    if not isinstance(mcp, dict) or "server" not in mcp:
+        return data
+    legacy = mcp.pop("server")
+    if isinstance(legacy, dict):
+        servers = mcp.get("servers")
+        if not isinstance(servers, dict):
+            servers = {}
+        mcp["servers"] = _deep_merge(legacy, servers)
+    else:
+        mcp["servers"] = legacy
+    return data
 
 
 def valid_provider_name(name: str) -> bool:
@@ -680,6 +746,7 @@ def _validate_computer_use(block: dict[str, Any], path: Path) -> None:
 
 
 def _validate(data: dict[str, Any], path: Path) -> None:
+    _normalize_mcp_alias(data)
     provider = data.get("provider")
     model = data.get("model")
     providers = data.get("providers")
@@ -1124,7 +1191,7 @@ def _validate_mcp_server(name: str, server: dict[str, Any], path: Path) -> None:
         raise ConfigError(
             f"{path}: {label}.transport must be one of {', '.join(_MCP_TRANSPORTS)}"
         )
-    for key in ("enabled", "read_only"):
+    for key in ("enabled", "read_only", "inherit_env"):
         value = server.get(key)
         if value is not None and not isinstance(value, bool):
             raise ConfigError(f"{path}: {label}.{key} must be a boolean")
@@ -1227,6 +1294,9 @@ class Settings:
     # not env-expanded). Config writes start from this, so `config set-model`
     # neither freezes every preset nor replaces `${VAR}` with its value.
     raw: dict[str, Any] | None = None
+    # Built-in bootstrap defaults overlaid with the config-home
+    # defaults.json / models.json / search.json files.
+    defaults: dict[str, Any] | None = None
 
     def get(self, path: str, default: Any = None) -> Any:
         value: Any = self.data
@@ -1302,7 +1372,7 @@ class Settings:
         """
         providers = (self.raw or {}).get("providers")
         block = providers.get(name) if isinstance(providers, dict) else None
-        defaults = DEFAULT_SETTINGS.get("providers")
+        defaults = (self.defaults or DEFAULT_SETTINGS).get("providers")
         default_block = defaults.get(name) if isinstance(defaults, dict) else None
         if isinstance(block, dict) and key in block:
             generated = (
@@ -1323,7 +1393,7 @@ class Settings:
 
     def provider_preset_value(self, name: str, key: str) -> Any:
         """Return a bundled provider value without the user's override."""
-        defaults = DEFAULT_SETTINGS.get("providers")
+        defaults = (self.defaults or DEFAULT_SETTINGS).get("providers")
         block = defaults.get(name) if isinstance(defaults, dict) else None
         return block.get(key) if isinstance(block, dict) else None
 
@@ -1351,10 +1421,11 @@ def load_settings(
     except FileNotFoundError:
         if require_file:
             raise ConfigError(f"settings file not found: {source}") from None
-        data = copy.deepcopy(DEFAULT_SETTINGS)
+        defaults = defaults_for_home(root)
+        data = copy.deepcopy(defaults)
         _coerce_root_values(data, set())
         _validate(data, source)
-        return Settings(data=data, home=root, source=source, raw={})
+        return Settings(data=data, home=root, source=source, raw={}, defaults=defaults)
     except (OSError, UnicodeDecodeError) as exc:
         # An existing but unreadable file must never silently fall back to
         # defaults: the user would be talking to a different provider than
@@ -1367,9 +1438,11 @@ def load_settings(
         raise ConfigError(f"cannot read {source}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"{source}: top-level value must be an object")
+    raw = _normalize_mcp_alias(raw)
 
     try:
-        data = _deep_merge(DEFAULT_SETTINGS, raw)
+        defaults = defaults_for_home(root)
+        data = _deep_merge(defaults, raw)
         unexpanded = _root_placeholder_view(data)
         placeholders = _placeholder_paths(unexpanded)
         data = _expand_root_settings(data)
@@ -1380,7 +1453,7 @@ def load_settings(
         _validate(data, source)
     except RecursionError as exc:
         raise ConfigError(f"{source}: settings nesting is too deep") from exc
-    return Settings(data=data, home=root, source=source, raw=raw)
+    return Settings(data=data, home=root, source=source, raw=raw, defaults=defaults)
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -1466,7 +1539,8 @@ def file_settings(settings: Settings) -> dict[str, Any]:
     values are returned unexpanded so ``${VAR}`` placeholders stay visible.
     """
     try:
-        return _deep_merge(DEFAULT_SETTINGS, copy.deepcopy(settings.raw or {}))
+        defaults = settings.defaults or DEFAULT_SETTINGS
+        return _deep_merge(defaults, copy.deepcopy(settings.raw or {}))
     except RecursionError as exc:
         raise ConfigError(f"{settings.source}: settings nesting is too deep") from exc
 
@@ -1479,9 +1553,11 @@ def write_settings(data: dict[str, Any], home: str | Path | None = None) -> Path
     """
     root = home_dir(home)
     path = _ensure_home_layout(root)
+    defaults = defaults_for_home(root)
+    data = _normalize_mcp_alias(copy.deepcopy(data))
     _validate(data, path)
     try:
-        pruned = _prune_defaults(data, DEFAULT_SETTINGS)
+        pruned = _prune_defaults(data, defaults)
         payload = {} if pruned is _OMIT else pruned
         text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     except (TypeError, ValueError, RecursionError) as exc:
@@ -1502,15 +1578,17 @@ def write_settings_document(
     """
     root = home_dir(home)
     path = _ensure_home_layout(root)
+    document = _normalize_mcp_alias(copy.deepcopy(document))
+    defaults = defaults_for_home(root)
     try:
-        unexpanded = _deep_merge(DEFAULT_SETTINGS, copy.deepcopy(document))
+        unexpanded = _deep_merge(defaults, copy.deepcopy(document))
         placeholders = _placeholder_paths(
             {key: value for key, value in unexpanded.items() if key != "providers"}
         )
         effective = _expand_root_settings(unexpanded)
         _coerce_root_values(effective, placeholders)
         _validate(effective, path)
-        pruned = _prune_defaults(document, DEFAULT_SETTINGS)
+        pruned = _prune_defaults(document, defaults)
         payload = {} if pruned is _OMIT else pruned
         text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     except (TypeError, ValueError, RecursionError) as exc:
@@ -1538,29 +1616,48 @@ def save_settings(
     return write_settings_document(document, home or settings.home)
 
 
+def _ensure_default_files(root: Path, *, overwrite: bool = False) -> None:
+    """Write editable ``defaults.json``, ``models.json``, ``search.json`` home files."""
+    for filename, payload in (
+        (DEFAULTS_FILENAME, CORE_DEFAULTS),
+        (MODELS_FILENAME, DEFAULT_MODELS),
+        (SEARCH_FILENAME, DEFAULT_SEARCH),
+    ):
+        path = root / filename
+        if overwrite or not path.exists():
+            _atomic_write(
+                path,
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            )
+
+
 def ensure_config(
     home: str | Path | None = None,
     *,
     overwrite: bool = False,
     minimal: bool = False,
 ) -> Path:
-    """Create the settings file.
+    """Create the settings file and the split defaults in the config home.
 
     ``minimal`` is used for the automatic first-run creation: pinning only the
-    provider/model keeps every other value live under the bundled defaults, so
+    provider/model keeps every other value live under the home defaults, so
     a later release can still correct a preset. ``minimalcode init`` keeps
-    writing the full template for users who want a file to edit.
+    writing the core template for users who want a file to edit; the core
+    defaults, provider presets, and web-search vendors live beside it in
+    ``defaults.json``, ``models.json``, and ``search.json``.
     """
     root = home_dir(home)
     path = _ensure_home_layout(root)
+    _ensure_default_files(root, overwrite=overwrite)
+    defaults = defaults_for_home(root)
     if overwrite or not path.exists():
         payload = (
             {
-                "provider": DEFAULT_SETTINGS["provider"],
-                "model": DEFAULT_SETTINGS["model"],
+                "provider": defaults["provider"],
+                "model": defaults["model"],
             }
             if minimal
-            else DEFAULT_SETTINGS
+            else copy.deepcopy(CORE_DEFAULTS)
         )
         _atomic_write(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     return path

@@ -4,7 +4,7 @@
 
 MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少启动开销、交互层级和上下文浪费，不提供炫技式 TUI。
 
-当前版本：`1.13.0`。运行时依赖只有 `httpx2`，Python 3.11–3.13。本文还包含 Unreleased 变更（见[升级指南](#升级指南)）。
+当前版本：`1.14.0`。运行时依赖只有 `httpx2`，Python 3.11–3.13。
 
 ## 目录
 
@@ -76,7 +76,7 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 
 ### 扩展
 
-- **MCP 工具**：`mcp.servers` 里的 Model Context Protocol 服务器会以 `mcp__<服务器>__<工具>` 出现在工具列表里，支持 `stdio`、streamable HTTP 和旧版 HTTP+SSE 三种传输。启动失败的服务器只记录错误、不影响其余工具；`/mcp` 查看状态，`/mcp refresh` 重新发现工具。未配置服务器时不启动任何进程或线程。
+- **MCP 工具**：`mcp.servers` 里的 Model Context Protocol 服务器会以 `mcp__<服务器>__<工具>` 出现在工具列表里，支持 `stdio`、streamable HTTP 和旧版 HTTP+SSE 三种传输。`stdio` 会按 `PATH`/`PATHEXT` 解析 `npx`、`uvx` 等包装命令（Windows 上即 `.cmd` 文件），`inherit_env: true` 会传递完整父进程环境。启动失败的服务器只记录错误、不影响其余工具；`/mcp` 查看状态，`/mcp refresh` 重新发现工具。未配置服务器时不启动任何进程或线程。
 - **子代理**：`subagent` 在子 shell 里启动一个新的 `minimalcode -p`，只把最终答复带回主会话；同一轮里相邻的多个调用并发执行，结果按请求顺序写回。
 
 ## 安装
@@ -93,7 +93,7 @@ pipx install .
 minimalcode init
 ```
 
-`init` 会在配置目录写入 `settings.json` 并创建 `sessions/`。首次正常运行如果发现配置缺失，也会自动生成，因此这一步是可选的。
+`init` 会在配置目录写入 `defaults.json`、`models.json`、`search.json`、`settings.json` 并创建 `sessions/`。所有配置 JSON 都只保存在配置目录，项目包内不再携带；首次正常运行如果发现配置缺失，也会自动生成，因此这一步是可选的。
 
 要求 Python 3.11–3.13。安装 `ripgrep`（`rg`）是可选的，但会让 `grep` / `find` 更快，并获得更完整的 ripgrep 语义。
 
@@ -162,7 +162,7 @@ minimalcode [prompt ...] [options]
 
 | 命令 | 说明 |
 |---|---|
-| `minimalcode init [--force]` | 创建配置目录与 `settings.json` |
+| `minimalcode init [--force]` | 创建配置目录与可编辑的 `defaults.json` / `models.json` / `search.json` / `settings.json` |
 | `minimalcode config [show]` | 打印合并后的配置，敏感字段显示为 `<redacted>` |
 | `minimalcode config path` | 打印配置文件路径 |
 | `minimalcode config set-model <id> [--context-window N]` | 写入默认模型；可识别供应商并自动更新上下文窗口，显式窗口则保持不变 |
@@ -240,7 +240,7 @@ JSON 输出字段：
 
 ### MCP 服务器
 
-MinimalCode 可以作为 MCP 客户端，把外部服务器的工具并入同一套工具循环。服务器在 `settings.json` 的 `mcp.servers` 里声明，工具名是 `mcp__<服务器名>__<工具名>`：
+MinimalCode 可以作为 MCP 客户端，把外部服务器的工具并入同一套工具循环。服务器在 `settings.json` 的 `mcp.servers` 里声明（旧文件里的单数 `mcp.server` 会被自动归一化），工具名是 `mcp__<服务器名>__<工具名>`：
 
 ```json
 {
@@ -266,7 +266,7 @@ MinimalCode 可以作为 MCP 客户端，把外部服务器的工具并入同一
 - 失败隔离：某个服务器启动失败或调用超时，只返回该服务器的错误，其余工具和后续回合照常。
 - 权限：`tools.allow` 支持 `mcp__<服务器>` / `mcp__<服务器>__*`；`--read-only` 只保留 `readOnlyHint: true` 或整台服务器 `read_only: true` 的工具。
 - 生命周期：`/new` 和 `/model` 复用同一批服务器进程；`/mcp refresh` 重新发现工具；退出时统一关闭。
-- 边界：`stdio` 服务器默认只拿到启动所需的环境变量；`cwd` 经过与文件工具相同的沙箱路径检查；服务器进程本身由你声明，不在沙箱后端内运行。
+- 边界：`stdio` 服务器默认只拿到启动所需的环境变量，需要完整环境时设 `inherit_env: true`；`cwd` 经过与文件工具相同的沙箱路径检查；服务器进程本身由你声明，不在沙箱后端内运行。
 
 完整字段与安全说明见 [docs/configuration.md](docs/configuration.md)。
 
@@ -348,7 +348,10 @@ Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用�
 
 ```text
 ~/.MinimalCode/
-├── settings.json   # 自动创建，与包内 defaults.json 深度合并
+├── settings.json   # 自动创建，与配置目录默认文件深度合并
+├── defaults.json   # 核心默认设置，可直接编辑
+├── models.json     # 供应商预设（39 个），可直接编辑
+├── search.json     # 顶层 web_tools 联网厂商配置
 ├── SYSTEM.md       # 可选，替换默认系统提示词
 ├── AGENTS.md       # 可选，全局规则
 ├── history.jsonl   # 可选，交互式输入历史（最多 500 条）
@@ -488,7 +491,7 @@ minimalcode config add-provider my-gateway `
 
 ### 内置供应商预设
 
-`defaults.json` 已经为常用供应商准备好端点、协议和密钥环境变量。它们不会猜模型 ID：交互中用 `/model 供应商/模型` 时显式给出模型，例如：
+配置目录里的 `models.json` 已经为常用供应商准备好端点、协议和密钥环境变量（`minimalcode init` 会从内置默认值生成，之后可直接编辑）。它们不会猜模型 ID：交互中用 `/model 供应商/模型` 时显式给出模型，例如：
 
 ```text
 /model deepseek/deepseek-flash
@@ -542,7 +545,7 @@ minimalcode config add-provider my-gateway `
 
 本地服务默认免密钥（`require_api_key: false`），`base_url` 指向环回地址时自动忽略系统代理。`ninfer`、`llama` 与 `basalt` 预设还固定了 `thinking: xhigh`；`ninfer` 使用 Chat Completions，`llama` 使用 llama.cpp 的 `/v1/responses`，`basalt` 使用 Responses 并自带 `vision`（`Qwen4-35B-A3B-Basalt`）。这是该接入点的默认推理强度，`--thinking` 和交互里的 `/effort` 仍然优先，其它供应商继续用全局 `thinking`（默认 `max`）。
 
-预设只固定端点和密钥变量名，`context_window` 保持一个保守值（`ollama` / `lmstudio` / `vllm` 为 `32768`，`ninfer` / `llama` 按 262144，`basalt` 按 524288，其余按各家公开的主推窗口填写），换到更大或更小的模型时按需在 `settings.json` 里调整。区域或套餐端点不同时（例如 MiniMax 国内站 `https://api.minimax.cn/v1`、StepFun 国际站 `https://api.stepfun.ai/v1`、火山方舟 `step_plan` 端点），覆盖 `base_url` 即可；Cohere 的兼容端点不接受 `stream_options`，所以预设里 `include_usage` 为 `false`。
+预设只固定端点和密钥变量名，`context_window` 保持一个保守值（`ollama` / `lmstudio` / `vllm` 为 `32768`，`ninfer` / `llama` 按 262144，`basalt` 按 524288，其余按各家公开的主推窗口填写），换到更大或更小的模型时按需在 `models.json` 里调整。区域或套餐端点不同时（例如 MiniMax 国内站 `https://api.minimax.cn/v1`、StepFun 国际站 `https://api.stepfun.ai/v1`、火山方舟 `step_plan` 端点），覆盖 `base_url` 即可；Cohere 的兼容端点不接受 `stream_options`，所以预设里 `include_usage` 为 `false`。
 
 `/model` 切换的是当前会话，不会修改 `settings.json`；要改默认值仍用 `minimalcode config set-provider` / `set-model`。切换后子代理也会继承新的供应商和模型。联网工具由顶层 `web_tools` 独立决定：切到非 DeepSeek 聊天时，DeepSeek 联网厂商从免费服务端工具变为按次计费的本地适配器，或改用配置的其它搜索厂商；`vision` 跟随聊天接入点，没有配置的供应商会移除 `read_image`。OCR、`transcribe`、`speech` 不同，它们由任一可用的 DeepSeek 接入点提供，切换聊天供应商时不会消失。
 
@@ -620,7 +623,7 @@ minimalcode --anthropic-env
 
 `backend` 可选 `auto`、`local`、`bwrap`、`firejail`、`sandbox-exec`、`docker`；不可用的后端会拒绝执行而不是降级。命令行提供 `--sandbox/--no-sandbox`、`--sandbox-backend`、`--sandbox-root`、`--sandbox-network`、`--sandbox-allow-host`、`--sandbox-timeout`、`--sandbox-max-output` 和 `--sandbox-allow-sensitive`，`minimalcode sandbox` 可查看当前策略与后端可用性。
 
-完整字段、默认值、Web 工具和视觉配置见 [docs/configuration.md](docs/configuration.md)；内置默认值以包内 `minimalcode/defaults.json` 为准。
+完整字段、默认值、Web 工具和视觉配置见 [docs/configuration.md](docs/configuration.md)；配置 JSON 全部位于配置目录：`defaults.json`、`models.json`、`search.json` 与用户覆盖的 `settings.json`。包内不包含这些 JSON 文件，内置 Python 默认值只作为配置目录文件缺失时的兜底。
 
 ## 终端高亮
 
@@ -763,8 +766,8 @@ minimalcode/
 ├── terminal_input.py # 交互式多行输入、持久历史、命令补全、编辑键与跨行退格
 ├── httpclient.py    # HTTP 客户端构造、代理策略与连接重试
 ├── prompt.py        # 系统提示词与 AGENTS.md 发现
-├── session.py       # JSONL 会话存储与检索
 ├── config.py        # 配置合并、校验、脱敏、原子写入、接入点命名规则
+├── builtin_defaults.py # 内置 Python 兜底默认值（不含配置 JSON）
 ├── deepseek.py      # DeepSeek 能力集、feature_source()、服务端联网声明与准入判定
 ├── web.py           # 顶层 web_tools 路由与 DeepSeek/Tavily/Brave/Serper/Exa/Bocha/Jina/SearXNG/generic 适配器
 ├── media.py         # 供应商 OCR / 语音识别 / 语音合成 / 文件解析客户端
@@ -773,8 +776,7 @@ minimalcode/
 ├── clawd.py         # Clawd on Desk 桌宠的生命周期上报
 ├── clipboard.py     # 系统剪贴板图片读取
 ├── importer.py      # Pi 配置迁移
-├── errors.py        # 统一异常类型
-└── defaults.json    # 内置默认配置
+└── errors.py        # 统一异常类型
 ```
 
 四个包的 `__all__` 是唯一公开接口（`tools`、`sandbox`、`provider`、`highlight`）。0.7.0 起不再为拆分前的模块级名字提供回退；私有 helper 从定义它的子模块导入，详见 [docs/compatibility.md](docs/compatibility.md)。
@@ -796,7 +798,7 @@ minimalcode/
 
 | 版本 | 升级时留意 |
 |---|---|
-| Unreleased | 移除 `--web` 网页界面与 `deepseek_web` 协议；`web_tools` 移到顶层并按厂商配置，DeepSeek 聊天 + DeepSeek 搜索自动用服务端免费工具，其它聊天用 DeepSeek 搜索按次计费；新增 `llama` / `basalt` 本地预设，顶层 `thinking` 默认改为 `max`；交互输入新增持久历史与补全；Computer Use 新增 `wait` 与按元素滚动。 |
+| 1.14.0 | 移除 `--web` 网页界面与 `deepseek_web` 协议；`web_tools` 移到顶层并按厂商配置，DeepSeek 聊天 + DeepSeek 搜索自动用服务端免费工具，其它聊天用 DeepSeek 搜索按次计费；新增 `llama` / `basalt` 本地预设，顶层 `thinking` 默认改为 `max`；配置 JSON 不再随项目/包发布，全部改为配置目录里的 `defaults.json` / `models.json` / `search.json` / `settings.json`；交互输入新增持久历史与补全；Computer Use 新增 `wait` 与按元素滚动；修复 MCP 的 `mcp.server` 别名、Windows `.cmd` 命令解析与 `inherit_env`。 |
 | 1.13.0 | 默认提示词改为纯执行契约；Computer Use 动作刷新默认不截图，`settle_ms` 默认改为 80 ms，并新增 `move` 与 `screenshot`。显式写出的旧配置继续生效。 |
 | 1.12.0 | 新增默认关闭的 Windows `computer` 工具；只有显式开启 `computer_use.enabled` 才会出现。现有配置与会话无需迁移。 |
 | 1.11.3 | 纯可靠性修复：坏 JSON / 坏会话的容错与运行时切换失败回滚。直接升级。 |
@@ -806,7 +808,7 @@ minimalcode/
 | 1.10.1 | 预设调整联网路径；残留的旧 `providers.<name>.web_tools` 块仍被兼容读取。 |
 | 1.10.0 | DeepSeek 的 HTTP 能力可以来自另一个接入点；Chat 工具消息回传 `reasoning_content`；切换供应商不再丢 OCR / 语音 / 联网工具。 |
 | 1.9.0 | 联网默认路径改为服务端 `server_tools`；旧版 provider 级 `web_tools` 块仍被兼容读取。 |
-| 1.8.0 | 该版本曾新增本地网页界面；Unreleased 已整块移除，当前只保留终端界面。 |
+| 1.8.0 | 该版本曾新增本地网页界面；1.14.0 已整块移除，当前只保留终端界面。 |
 | 1.7.0 | 新增 `ocr` / `transcribe` / `speech` 与会话标题；白名单模式下需要自己把新工具名加进 `tools.allow`。 |
 | 1.6.0 | 新增 `mcp.servers`；没有 `mcp` 块时不启动任何进程或线程。 |
 | ≤ 1.5.4 | 逐版本都是新增能力或缺陷修复，不需要改动配置。 |

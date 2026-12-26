@@ -1,6 +1,6 @@
 # Architecture
 
-Applies to MinimalCode 1.13.0 plus the Unreleased changes below.
+Applies to MinimalCode 1.14.0.
 
 MinimalCode keeps one process and one HTTP connection pool per run. There is no daemon, UI framework, embedded database, or background service.
 
@@ -23,7 +23,8 @@ CLI
 
 | Module | Responsibility |
 |---|---|
-| `config.py` | Settings merge, provider presets in `defaults.json`, validation, environment expansion, atomic config writes |
+| `config.py` | Settings merge, home JSON defaults (`defaults.json` core plus `models.json` / `search.json`), validation, environment expansion, atomic config writes |
+| `builtin_defaults.py` | Bootstrap Python literals for core defaults, 39 provider presets, and web-tools vendors; home JSON files override them and the package ships no config JSON |
 | `httpclient.py` | Client construction, proxy policy for loopback targets, bounded connection retries |
 | `sandbox/` | Sandbox policy, path/network checks, pluggable backends, bounded execution, audit |
 | `shell.py` | Shell detection, command prefixing, sandbox delegation, UTF-8 normalization |
@@ -162,7 +163,7 @@ answer retains neither.
 | Module | Responsibility |
 |---|---|
 | `protocol.py` | JSON-RPC 2.0 message builders/validators, content conversion, tool schema conversion and name normalisation |
-| `transport.py` | `StdioTransport` (child process pipes), `HTTPTransport` (streamable HTTP), `SSETransport` (legacy HTTP+SSE), base environment for stdio servers |
+| `transport.py` | `StdioTransport` (PATH/PATHEXT command resolution, child process pipes), `HTTPTransport` (streamable HTTP), `SSETransport` (legacy HTTP+SSE), base or inherited environment for stdio servers |
 | `client.py` | `MCPClient`: handshake, `tools/list` pagination, `tools/call`, server-request handling, per-server status |
 | `manager.py` | `MCPManager`: start servers concurrently, failure isolation, namespaced tool index, allowlist/read-only helpers, refresh, shutdown |
 

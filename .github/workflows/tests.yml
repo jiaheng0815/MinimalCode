@@ -51,10 +51,17 @@ jobs:
           wheel = wheels[0]
           assert wheel.name.split("-")[1] == __version__, wheel.name
           required = {
-              "minimalcode/defaults.json",
               "minimalcode/computer_use/windows_uia.ps1",
           }
+          forbidden = {
+              "minimalcode/defaults.json",
+              "minimalcode/models.json",
+              "minimalcode/search.json",
+          }
           with zipfile.ZipFile(wheel) as archive:
-              missing = required - set(archive.namelist())
+              names = set(archive.namelist())
+              missing = required - names
               assert not missing, sorted(missing)
+              packaged = forbidden & names
+              assert not packaged, sorted(packaged)
           PY

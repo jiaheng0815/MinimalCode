@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -28,6 +29,25 @@ import httpx2
 
 from ..httpclient import build_client
 from . import protocol
+
+
+def resolve_command(command: str) -> str:
+    """Resolve a stdio command through PATH and Windows ``PATHEXT``.
+
+    ``subprocess`` cannot launch a bare ``npx``/``uvx``/``open-computer-use``
+    on Windows because the real file is a ``.cmd`` shim; ``shutil.which``
+    returns that path (and is a no-op on POSIX for ordinary executables).
+    """
+    if not command:
+        return command
+    candidate = shutil.which(command)
+    if candidate:
+        return candidate
+    expanded = os.path.expanduser(command)
+    if os.path.isfile(expanded):
+        return expanded
+    return command
+
 
 # Sentinel pushed onto a receive queue once the peer can no longer answer.
 _CLOSED = object()
@@ -149,9 +169,10 @@ class StdioTransport:
         self._protocol_errors: deque[str] = deque(maxlen=3)
 
     def start(self) -> None:
+        executable = resolve_command(self.command)
         try:
             self._process = subprocess.Popen(
-                [self.command, *self.args],
+                [executable, *self.args],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -646,6 +667,7 @@ def create_transport(
     args: tuple[str, ...] = (),
     cwd: Path,
     env: Mapping[str, str] | None = None,
+    inherit_env: bool = False,
     url: str = "",
     headers: Mapping[str, str] | None = None,
     timeout: float,
@@ -659,7 +681,7 @@ def create_transport(
             command,
             args,
             cwd=cwd,
-            env=stdio_environment(env),
+            env=stdio_environment(env, inherit=inherit_env),
             label=label,
         )
     if transport == "http":

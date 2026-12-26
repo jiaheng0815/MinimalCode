@@ -20,6 +20,13 @@ from minimalcode.config import (
 )
 
 
+def _mutate_models(home: Path, mutate) -> None:
+    path = home / "models.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    mutate(document["providers"])
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
 class ConfigTests(unittest.TestCase):
     def test_defaults_and_created_config(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -294,10 +301,12 @@ class ConfigTests(unittest.TestCase):
                 tempfile.TemporaryDirectory() as temp,
             ):
                 home = Path(temp)
-                path = ensure_config(home)
-                data = json.loads(path.read_text(encoding="utf-8"))
-                data["providers"]["deepseek"][key] = value
-                path.write_text(json.dumps(data), encoding="utf-8")
+                ensure_config(home)
+
+                def mutate(providers, key=key, value=value):
+                    providers["deepseek"][key] = value
+
+                _mutate_models(home, mutate)
                 with self.assertRaises(ConfigError):
                     load_settings(home, require_file=True)
 
@@ -361,10 +370,13 @@ class ConfigTests(unittest.TestCase):
     def test_safety_check_level_is_validated(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
-            path = ensure_config(home)
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["providers"]["deepseek"]["safety_check"] = {"level": "extreme"}
-            path.write_text(json.dumps(data), encoding="utf-8")
+            ensure_config(home)
+            _mutate_models(
+                home,
+                lambda providers: providers["deepseek"].__setitem__(
+                    "safety_check", {"level": "extreme"}
+                ),
+            )
             with self.assertRaisesRegex(ConfigError, "safety_check.level"):
                 load_settings(home, require_file=True)
 
@@ -393,25 +405,34 @@ class ConfigTests(unittest.TestCase):
     def test_non_string_protocol_is_a_config_error(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
-            path = ensure_config(home)
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["providers"]["deepseek"]["protocol"] = []
-            path.write_text(json.dumps(data), encoding="utf-8")
+            ensure_config(home)
+            _mutate_models(
+                home,
+                lambda providers: providers["deepseek"].__setitem__("protocol", []),
+            )
             with self.assertRaisesRegex(ConfigError, "unsupported protocol"):
+                load_settings(home, require_file=True)
                 load_settings(home, require_file=True)
 
     def test_latest_reminder_is_a_boolean_and_expands_from_environment(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
-            path = ensure_config(home)
-            data = json.loads(path.read_text(encoding="utf-8"))
-            data["providers"]["deepseek"]["latest_reminder"] = "false"
-            path.write_text(json.dumps(data), encoding="utf-8")
+            ensure_config(home)
+            _mutate_models(
+                home,
+                lambda providers: providers["deepseek"].__setitem__(
+                    "latest_reminder", "false"
+                ),
+            )
             with self.assertRaisesRegex(ConfigError, "latest_reminder"):
                 load_settings(home, require_file=True)
 
-            data["providers"]["deepseek"]["latest_reminder"] = "${TEST_REMINDER}"
-            path.write_text(json.dumps(data), encoding="utf-8")
+            _mutate_models(
+                home,
+                lambda providers: providers["deepseek"].__setitem__(
+                    "latest_reminder", "${TEST_REMINDER}"
+                ),
+            )
             with patch.dict(os.environ, {"TEST_REMINDER": "false"}):
                 settings = load_settings(home, require_file=True)
                 _, provider = settings.provider_config("deepseek")
@@ -447,15 +468,17 @@ class ConfigTests(unittest.TestCase):
     def test_unresolved_provider_environment_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
-            path = ensure_config(home)
-            data = json.loads(path.read_text(encoding="utf-8"))
+            ensure_config(home)
+
+            def mutate(providers):
+                for block in providers.values():
+                    headers = block.get("headers")
+                    if isinstance(headers, dict):
+                        headers["X-Test"] = "${MINIMALCODE_TEST_MISSING_VALUE}"
+
             # Inject the unresolved placeholder into every bundled provider so
             # the test does not depend on which one happens to be the default.
-            for block in data["providers"].values():
-                headers = block.get("headers")
-                if isinstance(headers, dict):
-                    headers["X-Test"] = "${MINIMALCODE_TEST_MISSING_VALUE}"
-            path.write_text(json.dumps(data), encoding="utf-8")
+            _mutate_models(home, mutate)
             with patch.dict(os.environ, {}, clear=True):
                 settings = load_settings(home, require_file=True)
                 with self.assertRaisesRegex(ConfigError, "unset environment variable"):
@@ -598,6 +621,94 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "application/json")
         self.assertEqual(redacted["auth_token_env"], "<redacted>")
         self.assertEqual(redacted["api_key_env"], "SAFE_VARIABLE_NAME")
+
+    def test_split_defaults_seed_the_home_and_stay_editable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            ensure_config(home, minimal=True)
+            template = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+            self.assertNotIn("providers", template)
+            self.assertNotIn("web_tools", template)
+            settings = load_settings(home, require_file=True)
+            self.assertEqual(
+                len(settings.data["providers"]),
+                len(DEFAULT_SETTINGS["providers"]),
+            )
+
+            defaults = json.loads((home / "defaults.json").read_text(encoding="utf-8"))
+            defaults["thinking"] = "low"
+            (home / "defaults.json").write_text(json.dumps(defaults), encoding="utf-8")
+            models = json.loads((home / "models.json").read_text(encoding="utf-8"))
+            models["providers"]["deepseek"]["context_window"] = 123456
+            (home / "models.json").write_text(json.dumps(models), encoding="utf-8")
+            search = json.loads((home / "search.json").read_text(encoding="utf-8"))
+            search["web_tools"]["provider"] = "tavily"
+            (home / "search.json").write_text(json.dumps(search), encoding="utf-8")
+
+            reloaded = load_settings(home, require_file=True)
+            self.assertEqual(reloaded.get("thinking"), "low")
+            self.assertEqual(
+                reloaded.data["providers"]["deepseek"]["context_window"], 123456
+            )
+            self.assertEqual(reloaded.data["web_tools"]["provider"], "tavily")
+
+    def test_missing_home_default_files_fall_back_to_builtin(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            home.mkdir(parents=True, exist_ok=True)
+            (home / "settings.json").write_text("{}", encoding="utf-8")
+            settings = load_settings(home, require_file=True)
+            self.assertEqual(
+                len(settings.data["providers"]),
+                len(DEFAULT_SETTINGS["providers"]),
+            )
+            self.assertEqual(
+                settings.data["web_tools"]["providers"].keys(),
+                DEFAULT_SETTINGS["web_tools"]["providers"].keys(),
+            )
+
+    def test_malformed_home_defaults_file_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            ensure_config(home)
+            (home / "models.json").write_text("{not json", encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "models.json"):
+                load_settings(home, require_file=True)
+
+    def test_legacy_mcp_server_alias_is_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            (home / "settings.json").write_text(
+                json.dumps({"mcp": {"server": {"fake": {"command": "echo"}}}}),
+                encoding="utf-8",
+            )
+            settings = load_settings(home, require_file=True)
+        self.assertEqual(settings.get("mcp.servers.fake.command"), "echo")
+        self.assertNotIn("server", settings.raw["mcp"])
+        self.assertEqual(
+            file_settings(settings)["mcp"]["servers"]["fake"]["command"], "echo"
+        )
+
+    def test_mcp_inherit_env_must_be_a_boolean(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            (home / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "mcp": {
+                            "servers": {
+                                "fake": {
+                                    "command": "echo",
+                                    "inherit_env": "yes",
+                                }
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigError, "inherit_env"):
+                load_settings(home, require_file=True)
 
 
 if __name__ == "__main__":

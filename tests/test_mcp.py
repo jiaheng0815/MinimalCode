@@ -1285,6 +1285,44 @@ class ClientUnitTests(unittest.TestCase):
 
         notify.assert_called_once_with("notifications/initialized")
 
+    def test_inherit_env_is_parsed_and_forwarded_to_the_stdio_transport(self) -> None:
+        config = MCPServerConfig.from_settings(
+            "fake",
+            {"command": "x", "inherit_env": True},
+        )
+        self.assertTrue(config.inherit_env)
+        with patch.dict(os.environ, {"MCP_INHERIT_SECRET": "hidden"}):
+            transport = create_transport(
+                transport="stdio",
+                command="fake",
+                cwd=Path.cwd(),
+                inherit_env=config.inherit_env,
+                timeout=1,
+                startup_timeout=1,
+            )
+        self.assertEqual(transport.env["MCP_INHERIT_SECRET"], "hidden")
+
+    def test_resolve_command_uses_which_and_existing_paths(self) -> None:
+        with patch.object(
+            mcp_transport.shutil,
+            "which",
+            return_value=r"C:\tools\npx.CMD",
+        ):
+            self.assertEqual(mcp_transport.resolve_command("npx"), r"C:\tools\npx.CMD")
+        with tempfile.TemporaryDirectory() as temp:
+            executable = Path(temp) / "tool"
+            executable.write_text("", encoding="utf-8")
+            with patch.object(mcp_transport.shutil, "which", return_value=None):
+                self.assertEqual(
+                    mcp_transport.resolve_command(str(executable)),
+                    str(executable),
+                )
+        with patch.object(mcp_transport.shutil, "which", return_value=None):
+            self.assertEqual(
+                mcp_transport.resolve_command("definitely-missing"),
+                "definitely-missing",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

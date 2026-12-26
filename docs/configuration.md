@@ -1,11 +1,15 @@
 # Configuration reference
 
-Applies to MinimalCode 1.13.0 plus the Unreleased changes below.
+Applies to MinimalCode 1.14.0.
 
 The default configuration root is `~/.MinimalCode`. Override it with `MINIMALCODE_HOME` or `--home`.
 
-Built-in defaults are data, not Python literals: they live in
-`minimalcode/defaults.json` from the installed package.
+Configuration JSON lives only in the configuration root, never inside the
+installed package: `defaults.json` (core settings), `models.json` (provider
+presets), `search.json` (web-tools vendors), and `settings.json` (user
+overrides). `minimalcode init` seeds the first three from the built-in Python
+bootstrap defaults in `minimalcode/builtin_defaults.py`; home files override
+those fallbacks, and `settings.json` overrides everything.
 
 ## Contents
 
@@ -16,9 +20,10 @@ Built-in defaults are data, not Python literals: they live in
 - [Clawd on Desk](#clawd-on-desk) · [MCP](#mcp) — [Shared block](#shared-block) · [Server fields](#server-fields) · [Transports](#transports) · [Tool names and policy](#tool-names-and-policy) · [Environment and workspace](#environment-and-workspace)
 - [See also](#see-also)
 
-Every top-level key has its own section below; `defaults.json` is the authority for
-a value the tables mark as a default, so `minimalcode config show` is the fastest
-way to see what a given installation actually resolved.
+Every top-level key has its own section below; the configuration-home
+`defaults.json`, `models.json`, and `search.json` are the authority for a value
+the tables mark as a default, so `minimalcode config show` is the fastest way to
+see what a given installation actually resolved.
 
 ## Top-level settings
 
@@ -653,7 +658,7 @@ provider's `vision` endpoint.
 
 ## Built-in provider presets
 
-`defaults.json` ships endpoint and credential presets for the providers below. A preset never guesses a model ID: pass it explicitly, for example `/model deepseek/deepseek-flash` in the interactive loop or `--provider` / `--model` on the command line. Existing `settings.json` files receive the presets through the normal defaults merge; a provider the user already defined wins for the keys it sets.
+The `models.json` file in the configuration root holds the endpoint and credential presets for the providers below; `minimalcode init` generates it from the built-in defaults so it can be edited directly, and the package ships no JSON config. A preset never guesses a model ID: pass it explicitly, for example `/model deepseek/deepseek-flash` in the interactive loop or `--provider` / `--model` on the command line. Existing `settings.json` files receive the presets through the normal defaults merge; a provider the user already defined wins for the keys it sets.
 
 | Provider | `api_key_env` | Protocol |
 |---|---|---|
@@ -1003,7 +1008,9 @@ the only dependency is still `httpx2`.
 No server is started while `mcp.servers` is empty. A server that fails to start
 (no such command, handshake timeout, protocol error) is recorded and skipped:
 the built-in tools and the remaining servers keep working, and the failure is
-shown by `/mcp`, `/status`, and `minimalcode mcp`.
+shown by `/mcp`, `/status`, and `minimalcode mcp`. A legacy singular
+`mcp.server` object is accepted and merged into `mcp.servers` (explicit
+`servers` entries win on a name clash).
 
 ### Shared block
 
@@ -1040,9 +1047,10 @@ becomes part of every tool name the model sees.
 
 ### Transports
 
-- `stdio` starts `command` with `args` in `cwd` and exchanges newline-delimited
-  JSON-RPC on the child's pipes. Stderr is captured (last few lines) so a
-  startup failure reports why.
+- `stdio` resolves `command` through `PATH`/`PATHEXT` (so `npx`, `uvx`, and
+  Windows `.cmd` shims such as `open-computer-use` work) and exchanges
+  newline-delimited JSON-RPC on the child's pipes. Stderr is captured (last few
+  lines) so a startup failure reports why.
 - `http` posts one JSON-RPC message per request with
   `Accept: application/json, text/event-stream`, accepts a JSON or SSE reply,
   and echoes the server's `Mcp-Session-Id` and the negotiated

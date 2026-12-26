@@ -45,7 +45,6 @@ include = ["minimalcode*"]
 
 [tool.setuptools.package-data]
 minimalcode = [
-  "defaults.json",
   "computer_use/*.ps1",
 ]
 

@@ -72,7 +72,6 @@ STABLE_PACKAGES = (
 )
 
 RUNTIME_ASSETS = {
-    "minimalcode/defaults.json",
     "minimalcode/computer_use/windows_uia.ps1",
 }
 
@@ -139,6 +138,11 @@ class PackageSurfaceTests(unittest.TestCase):
             set(),
             "Required runtime assets must be declared and exist on disk",
         )
+
+    def test_config_json_lives_in_the_home_not_the_package(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for name in ("defaults.json", "models.json", "search.json"):
+            self.assertFalse((root / "minimalcode" / name).exists(), name)
 
 
 if __name__ == "__main__":

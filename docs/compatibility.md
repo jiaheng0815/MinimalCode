@@ -1,6 +1,6 @@
 # Compatibility and migration
 
-Applies to MinimalCode 1.13.0 plus the Unreleased changes below.
+Applies to MinimalCode 1.14.0.
 
 The public API of a package is the set of names in its `__all__`. Everything
 else is internal and may move between releases.
@@ -8,7 +8,7 @@ else is internal and may move between releases.
 Since 1.7.0 no `__all__` name, CLI flag, configuration key, JSON output field,
 session format, or import path had been removed (1.0 – 1.6.0 kept the same
 promise; the per-version sections below record anything that moved) until the
-local web UI and the `deepseek_web` protocol were removed after 1.13.0:
+local web UI and the `deepseek_web` protocol were removed in 1.14.0:
 `--web`, `--web-host`, `--web-port`, the `minimalcode.webui` package, the
 `deepseek-web` preset, and the `deepseek_web` protocol value are gone. The
 0.6 → 0.7 migration still describes the current public surface
@@ -28,7 +28,7 @@ keys. Each version links to its own section.
 
 | Version | Kind | What it means when upgrading |
 |---|---|---|
-| [Unreleased](#unreleased-additions) | added, changed, removed | Top-level multi-vendor `web_tools`; `llama` / `basalt` presets; terminal history and completion; Computer Use `wait` and element scrolling; `--web` and `deepseek_web` removed. |
+| [1.14.0](#what-1140-added) | added, changed, fixed, removed | Top-level multi-vendor `web_tools`; `llama` / `basalt` presets; home-only `defaults.json` / `models.json` / `search.json` defaults (no packaged config JSON); terminal history and completion; Computer Use `wait` and element scrolling; MCP alias, Windows command resolution, and `inherit_env`; `--web` and `deepseek_web` removed. |
 | [1.13.0](#what-1130-changed) | added, changed | Execution-first prompt; faster persistent Computer Use worker; lightweight action refreshes; `move` and `screenshot` arguments. |
 | [1.12.0](#what-1120-added) | added | Windows Computer Use: the opt-in `computer` tool, `computer_use` package, screenshot vision recognition, UI Automation observation, and simulated input. |
 | [1.11.3](#what-1113-fixed) | fixed | Hardening only: malformed input, protocol replay, web-runtime switching, modified-Enter handling. |
@@ -47,13 +47,13 @@ keys. Each version links to its own section.
 The following keys changed their effective default without changing their name:
 `server_tools.enabled` and `web_tools.enabled` in 1.9.0 (flipped back in
 1.11.1), `providers.<name>.thinking` in 1.11.0, `computer_use.settle_ms` in
-1.13.0, and the top-level `thinking` in the Unreleased changes (`high` →
-`max`). The bundled presets also set `server_tools.enabled: true` again while
+1.13.0, and the top-level `thinking` in 1.14.0 (`high` → `max`). The bundled
+presets also set `server_tools.enabled: true` again while
 `web_tools` moves to the top level. A file that explicitly wrote the old value
 keeps it: nothing is rewritten on the user's behalf, and no `init` or `config`
 command repairs a stale block.
 
-## Unreleased additions
+## What 1.14.0 added
 
 - `computer` adds the opt-in `wait` action (bounded `timeout_ms`) and accepts
   `element_index` as an alternative to coordinates for `scroll`. Observation
@@ -79,7 +79,7 @@ command repairs a stale block.
   `/api/show`, and LM Studio `/api/v0/models` share one deadline, an 8 MiB
   response cap, no redirects or retries, and return `None` on failure.
 
-## Unreleased changes
+## What 1.14.0 changed
 
 - A DeepSeek API chat provider whose selected web vendor is DeepSeek now uses
   the built-in free `deepseek_web_search` / `deepseek_read_url` server tools.
@@ -95,8 +95,24 @@ command repairs a stale block.
   CLI resolves context windows from known model families and preset fallbacks;
   `fetch_model_context()` remains available to embedders but is not called
   during startup.
+- Defaults are split and live only in the configuration home: `defaults.json`
+  keeps core settings, `models.json` holds the 39 provider presets, and
+  `search.json` holds the top-level `web_tools` vendors. `minimalcode init`
+  seeds all three from the built-in Python bootstrap literals; the package no
+  longer ships any config JSON. Home files override those fallbacks and
+  `settings.json` overrides everything. The generated `settings.json` template
+  no longer duplicates providers or web tools. Existing full settings files
+  keep working unchanged.
+## What 1.14.0 fixed
 
-## Unreleased removals
+- The legacy singular `mcp.server` block is normalized into `mcp.servers`
+  instead of being ignored; explicit `servers` entries win on a name clash.
+- Stdio MCP commands are resolved through `PATH`/`PATHEXT`, so Windows `.cmd`
+  shims such as `npx`, `uvx`, and `open-computer-use` start correctly.
+- `inherit_env: true` on a stdio server now actually passes the parent process
+  environment to the child (it was validated/documented but ignored).
+
+## What 1.14.0 removed
 
 - The local web UI is removed: the `--web`, `--web-host`, and `--web-port` flags,
   the `minimalcode.webui` package (`serve`, `create_server`, `WebRuntime`,

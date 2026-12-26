@@ -73,6 +73,14 @@ class MCPManager:
             block = {}
         enabled = bool(block.get("enabled", True))
         servers = block.get("servers")
+        legacy = block.get("server")
+        if isinstance(legacy, dict):
+            # Accept the early singular spelling for a manager built from a
+            # plain mapping (Settings.load_settings normalizes it already).
+            if isinstance(servers, dict) and servers:
+                servers = {**legacy, **servers}
+            else:
+                servers = legacy
         configs: list[MCPServerConfig] = []
         if enabled and isinstance(servers, dict):
             for name, data in servers.items():

@@ -1,6 +1,6 @@
 # 更新日志
 
-## Unreleased
+## 1.14.0 - 2026-12-26
 
 ### 移除
 
@@ -22,21 +22,24 @@
 - `web_tools` 不再挂在内置供应商预设里；旧的 `providers.<name>.web_tools` 块仍会被路由层兼容读取，但 `init` / `config show` 只写顶层配置。
 - `deepseek` 与 `deepseek-anthropic` 预设的 `server_tools.enabled` 默认改为 `true`（`web_search` / `read_url` 单独可关），旧的「服务端工具是错误路径」启动提示已静默。
 - 顶层 `thinking` 默认值由 `high` 改为 `max`；`ninfer` / `llama` / `basalt` 预设仍以 `thinking: xhigh` 覆盖，显式 `--thinking` 和交互式 `/effort` 继续优先。
+- 默认配置拆分并移出项目包：`defaults.json` 只保留核心设置，39 个供应商预设移到 `models.json`，联网厂商移到 `search.json`；项目包内不再包含任何配置 JSON，`minimalcode init` 会把这三份可编辑文件写到配置目录（`~/.MinimalCode/`），`settings.json` 模板不再复制这些内容。
 
 ### 修复
 
 - Responses 输入中的 system/user/assistant 消息现在都显式携带 `type: "message"`，修复 llama.cpp 多轮对话返回 `Cannot determine type of 'item'` 的 400 错误。
 - 联网适配器统一补全分页/结果/页面内容的类型检查、超长截断、URL 去重与计分排序；没有 Fetch API 的 Brave / Bocha / SearXNG 提供有界直连抓取回退。
 - `fetch_model_context()` 的远端模型元数据查询在整个请求链路上共用一个截止时间，并拒绝非有限超时；慢端点不再拖延模型切换或测试。
+- MCP：`mcp.server` 单数键现在会被归一化为 `mcp.servers`（旧手写配置不再静默忽略服务器）；Windows 下 `npx` / `uvx` / `open-computer-use` 等 `.cmd` 包装命令通过 `PATH`/`PATHEXT` 解析后启动；`inherit_env: true` 真正传递父进程环境变量。
 
 ### 配置
 
 - 新增可选的 `context_window` / `context_window_auto` 标记；显式窗口优先，自动值可在后续换模型时更新。`config add-provider` 和 `config set-model` 新增 `--context-window`。
 - `config add-provider --context-window N` 可以不带 `--model` 单独固定窗口；只有同时给出 `--model` 时才写入 `context_window_model`。
+- 配置目录新增可编辑的 `defaults.json`（核心设置）、`models.json`（`providers`）与 `search.json`（`web_tools`）；启动时先使用 `minimalcode/builtin_defaults.py` 的内置兜底，再用配置目录中的这三份 JSON 覆盖，最后合并 `settings.json`。缺失或损坏会明确报错，旧配置无需迁移。
 
 ### 测试
 
-- 新增模型家族推断、上下文目录、远端元数据解析、自动供应商持久化、顶层 `web_tools` 路由与付费/免费分流、Tavily/Brave/Serper/Exa/SearXNG/Bocha 适配器、终端输入历史/补全与编辑键、Computer Use 等待/元素滚动/缩放坐标及命令行回归测试。
+- 新增模型家族推断、上下文目录、远端元数据解析、自动供应商持久化、顶层 `web_tools` 路由与付费/免费分流、Tavily/Brave/Serper/Exa/SearXNG/Bocha 适配器、终端输入历史/补全与编辑键、Computer Use 等待/元素滚动/缩放坐标、`search.json`/`models.json` 拆分与 MCP 修复（别名、命令解析、`inherit_env`）及命令行回归测试。
 
 ## 1.13.0 - 2026-12-03
 

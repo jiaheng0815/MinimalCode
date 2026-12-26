@@ -38,6 +38,7 @@ class MCPServerConfig:
     headers: Mapping[str, str] = field(default_factory=dict)
     enabled: bool = True
     read_only: bool = False
+    inherit_env: bool = False
     timeout_seconds: float = 60.0
     startup_timeout_seconds: float = 20.0
     include_tools: tuple[str, ...] = ()
@@ -76,6 +77,7 @@ class MCPServerConfig:
             headers={str(k): str(v) for k, v in (server.get("headers") or {}).items()},
             enabled=bool(pick("enabled", True)),
             read_only=bool(server.get("read_only", False)),
+            inherit_env=bool(pick("inherit_env", False)),
             timeout_seconds=float(pick("timeout_seconds", 60.0)),
             startup_timeout_seconds=float(pick("startup_timeout_seconds", 20.0)),
             include_tools=strings(server.get("include_tools")),
@@ -142,6 +144,7 @@ class MCPClient:
                 args=self.config.args,
                 cwd=self.cwd,
                 env=self.config.env,
+                inherit_env=self.config.inherit_env,
                 url=self.config.url,
                 headers=self.config.headers,
                 timeout=self.config.timeout_seconds,
