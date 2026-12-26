@@ -212,16 +212,19 @@ def build_client(
     )
 
 
-def post_json(
+def request_json(
     client: httpx2.Client,
+    method: str,
     url: str,
-    payload: dict[str, Any],
+    payload: dict[str, Any] | None = None,
     *,
     label: str,
     timeout: float,
     deadline: float | None = None,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """POST a JSON body and return the parsed object, retrying connect failures.
+    """Send one JSON request and parse the object, retrying connect failures.
 
     ``deadline`` is an absolute ``time.monotonic()`` value bounding the whole
     call, including backoff sleeps; it defaults to one ``timeout`` window. Only
@@ -241,12 +244,16 @@ def post_json(
         response_received = False
         try:
             try:
-                request = client.build_request(
-                    "POST",
-                    url,
-                    json=payload,
-                    timeout=httpx2.Timeout(remaining, connect=min(20.0, remaining)),
-                )
+                request_kwargs: dict[str, Any] = {
+                    "timeout": httpx2.Timeout(remaining, connect=min(20.0, remaining)),
+                }
+                if payload is not None:
+                    request_kwargs["json"] = payload
+                if params is not None:
+                    request_kwargs["params"] = params
+                if headers is not None:
+                    request_kwargs["headers"] = headers
+                request = client.build_request(method, url, **request_kwargs)
             except (RecursionError, TypeError, ValueError) as exc:
                 raise ToolError(
                     f"provider {label} request serialization failed: {exc}"
@@ -339,7 +346,7 @@ def post_json(
             raise ToolError(f"provider {label} request returned an invalid response")
         return data
     if attempts == 0:
-        # The budget was already spent before the first POST; reporting
+        # The budget was already spent before the first request; reporting
         # "after 0 attempts: None" hid that and printed a literal None.
         raise ToolError(
             f"provider {label} request timed out before the first attempt: "
@@ -355,6 +362,50 @@ def post_json(
     ) from last_error
 
 
+def post_json(
+    client: httpx2.Client,
+    url: str,
+    payload: dict[str, Any],
+    *,
+    label: str,
+    timeout: float,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """POST a JSON body and return the parsed object, retrying connect failures."""
+    return request_json(
+        client,
+        "POST",
+        url,
+        payload,
+        label=label,
+        timeout=timeout,
+        deadline=deadline,
+    )
+
+
+def get_json(
+    client: httpx2.Client,
+    url: str,
+    *,
+    label: str,
+    timeout: float,
+    deadline: float | None = None,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """GET a JSON object, retrying connect failures under one deadline."""
+    return request_json(
+        client,
+        "GET",
+        url,
+        label=label,
+        timeout=timeout,
+        deadline=deadline,
+        params=params,
+        headers=headers,
+    )
+
+
 __all__ = [
     "CONNECTION_ATTEMPTS",
     "CONNECTION_BACKOFF_CAP_SECONDS",
@@ -363,8 +414,10 @@ __all__ = [
     "build_client",
     "build_headers",
     "connection_backoff",
+    "get_json",
     "is_loopback_url",
     "merge_headers",
     "post_json",
+    "request_json",
     "resolve_trust_env",
 ]

@@ -363,6 +363,9 @@ def _coerce_root_values(data: dict[str, Any], paths: set[tuple[str, ...]]) -> No
             ),
             floats=("timeout_seconds",),
         )
+    web_tools = data.get("web_tools")
+    if isinstance(web_tools, dict):
+        _coerce_keys(web_tools, "web_tools", paths, bools=("enabled",))
 
 
 def _expand_root_settings(data: dict[str, Any]) -> dict[str, Any]:
@@ -374,9 +377,38 @@ def _expand_root_settings(data: dict[str, Any]) -> dict[str, Any]:
     """
     expanded = dict(data)
     for key, value in data.items():
-        if key != "providers":
-            expanded[key] = expand_env(value)
+        if key == "providers":
+            continue
+        if key == "web_tools" and isinstance(value, dict):
+            root = dict(value)
+            for subkey, subvalue in value.items():
+                if subkey != "providers":
+                    root[subkey] = expand_env(subvalue)
+            expanded[key] = root
+            continue
+        expanded[key] = expand_env(value)
     return expanded
+
+
+def _root_placeholder_view(data: dict[str, Any]) -> dict[str, Any]:
+    """Return the root values whose placeholders are checked eagerly.
+
+    Provider tables and web-tool vendor blocks are expanded lazily so an
+    unused vendor with an unset ``${VAR}`` never blocks startup.
+    """
+    view: dict[str, Any] = {}
+    for key, value in data.items():
+        if key == "providers":
+            continue
+        if key == "web_tools" and isinstance(value, dict):
+            view[key] = {
+                subkey: subvalue
+                for subkey, subvalue in value.items()
+                if subkey != "providers"
+            }
+            continue
+        view[key] = value
+    return view
 
 
 def _validate_integrations(integrations: dict[str, Any], path: Path) -> None:
@@ -446,6 +478,139 @@ def _validate_safety_check(safety: dict[str, Any], path: Path, key: str) -> None
         raise ConfigError(
             f"{path}: {key}.level must be one of {', '.join(sorted(SAFETY_LEVELS))}"
         )
+
+
+_WEB_TOOL_KINDS = frozenset(
+    {
+        "deepseek",
+        "generic",
+        "tavily",
+        "brave",
+        "serper",
+        "exa",
+        "bocha",
+        "jina",
+        "searxng",
+    }
+)
+
+
+def _validate_web_provider(
+    name: str, block: dict[str, Any], path: Path, key: str
+) -> None:
+    """Validate one top-level web-tools vendor block."""
+    for field in ("enabled", "require_api_key", "default_need_content", "trust_env"):
+        value = block.get(field)
+        if (
+            value is not None
+            and not _has_env_placeholder(value)
+            and not isinstance(value, bool)
+        ):
+            raise ConfigError(f"{path}: {key}.{field} must be a boolean")
+    for field in ("base_url", "fetch_base_url"):
+        value = block.get(field)
+        if value is None or _has_env_placeholder(value):
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{path}: {key}.{field} must be a non-empty string")
+        try:
+            parsed = urlsplit(value)
+            _ = parsed.port
+            hostname = parsed.hostname
+        except ValueError as exc:
+            raise ConfigError(f"{path}: {key}.{field} is invalid: {exc}") from exc
+        if parsed.scheme not in {"http", "https"} or not hostname:
+            raise ConfigError(f"{path}: {key}.{field} must be an http or https URL")
+    kind = block.get("kind")
+    if (
+        kind is not None
+        and not _has_env_placeholder(kind)
+        and (not isinstance(kind, str) or kind not in _WEB_TOOL_KINDS)
+    ):
+        raise ConfigError(
+            f"{path}: {key}.kind must be one of {', '.join(sorted(_WEB_TOOL_KINDS))}"
+        )
+    for field in (
+        "search_path",
+        "fetch_path",
+        "api_key",
+        "api_key_env",
+    ):
+        value = block.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ConfigError(f"{path}: {key}.{field} must be a string")
+    headers = block.get("headers")
+    if headers is not None and not isinstance(headers, dict):
+        raise ConfigError(f"{path}: {key}.headers must be an object")
+    for field in ("default_count", "max_count", "max_content_chars"):
+        value = block.get(field)
+        if (
+            value is not None
+            and not _has_env_placeholder(value)
+            and (not isinstance(value, int) or isinstance(value, bool) or value < 1)
+        ):
+            raise ConfigError(f"{path}: {key}.{field} must be a positive integer")
+    for field, minimum, inclusive in (
+        ("timeout_seconds", 0, False),
+        ("min_rerank_score", 0, True),
+    ):
+        value = block.get(field)
+        if value is None or _has_env_placeholder(value):
+            continue
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise ConfigError(f"{path}: {key}.{field} must be a number")
+        if not math.isfinite(float(value)) or (
+            float(value) <= minimum if not inclusive else float(value) < minimum
+        ):
+            bounds = f">={minimum}" if inclusive else f">{minimum}"
+            raise ConfigError(f"{path}: {key}.{field} must be {bounds}")
+    default_count = block.get("default_count")
+    max_count = block.get("max_count")
+    if (
+        isinstance(default_count, int)
+        and isinstance(max_count, int)
+        and max_count < default_count
+    ):
+        raise ConfigError(f"{path}: {key}.max_count must be >= default_count")
+
+
+def _validate_web_tools(block: dict[str, Any], path: Path) -> None:
+    """Validate the top-level web search/fetch configuration."""
+    if not isinstance(block.get("enabled"), bool):
+        raise ConfigError(f"{path}: web_tools.enabled must be a boolean")
+    provider = block.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        raise ConfigError(f"{path}: web_tools.provider must be a non-empty string")
+    providers = block.get("providers")
+    if not isinstance(providers, dict):
+        raise ConfigError(f"{path}: web_tools.providers must be an object")
+    for name, item in providers.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(
+                f"{path}: web_tools provider names must be non-empty strings"
+            )
+        if not isinstance(item, dict):
+            raise ConfigError(f"{path}: web_tools.providers.{name} must be an object")
+        _validate_web_provider(name, item, path, f"web_tools.providers.{name}")
+    if not _has_env_placeholder(provider) and provider not in {"auto", *providers}:
+        raise ConfigError(
+            f"{path}: web_tools.provider {provider!r} is not defined in "
+            "web_tools.providers"
+        )
+
+
+def _coerce_web_tool_values(name: str, block: dict[str, Any]) -> dict[str, Any]:
+    """Re-type environment-expanded values in one web-tools vendor block."""
+    for key in ("enabled", "require_api_key", "default_need_content", "trust_env"):
+        if key in block:
+            block[key] = _coerce_bool(block[key], f"web_tools.providers.{name}.{key}")
+    for key in ("default_count", "max_count", "max_content_chars"):
+        if key in block:
+            block[key] = _coerce_int(block[key], f"web_tools.providers.{name}.{key}")
+    for key in ("timeout_seconds", "min_rerank_score"):
+        if key in block:
+            block[key] = _coerce_float(block[key], f"web_tools.providers.{name}.{key}")
+    return block
 
 
 def _validate_server_tools(block: dict[str, Any], path: Path, key: str) -> None:
@@ -552,10 +717,12 @@ def _validate(data: dict[str, Any], path: Path) -> None:
         "mcp",
         "integrations",
         "reminder",
+        "web_tools",
     ):
         if not isinstance(data.get(key), dict):
             raise ConfigError(f"{path}: {key} must be an object")
 
+    _validate_web_tools(data["web_tools"], path)
     _validate_integrations(data["integrations"], path)
     _validate_reminder(data["reminder"], path)
     _validate_computer_use(data["computer_use"], path)
@@ -711,7 +878,6 @@ def _validate_provider(name: str, provider: dict[str, Any], path: Path) -> None:
         "openai_chat",
         "openai_responses",
         "anthropic_messages",
-        "deepseek_web",
     }:
         raise ConfigError(
             f"{path}: provider {name!r} uses unsupported protocol {protocol!r}"
@@ -1092,6 +1258,34 @@ class Settings:
             ) from exc
         return provider_name, expanded
 
+    def web_tools_provider(self, name: str) -> dict[str, Any]:
+        """Return one lazily expanded top-level web-tools vendor block."""
+        block = None
+        root = self.data.get("web_tools")
+        if isinstance(root, dict):
+            providers = root.get("providers")
+            if isinstance(providers, dict):
+                block = providers.get(name)
+        if not isinstance(block, dict):
+            raise ConfigError(f"web tools provider {name!r} is not defined")
+        try:
+            expanded = expand_env(copy.deepcopy(block))
+            unresolved = _unresolved_env(expanded)
+            if unresolved is not None:
+                raise ConfigError(
+                    f"web tools provider {name!r} has an unset environment "
+                    f"variable: {unresolved}"
+                )
+            expanded = _coerce_web_tool_values(name, expanded)
+            _validate_web_provider(
+                name, expanded, self.source, f"web_tools.providers.{name}"
+            )
+        except RecursionError as exc:
+            raise ConfigError(
+                f"web tools provider {name!r} configuration is nested too deeply"
+            ) from exc
+        return expanded
+
     def effective_provider(self, override: str | None = None) -> str:
         return override or str(self.data["provider"])
 
@@ -1176,12 +1370,10 @@ def load_settings(
 
     try:
         data = _deep_merge(DEFAULT_SETTINGS, raw)
-        unexpanded = {key: value for key, value in data.items() if key != "providers"}
+        unexpanded = _root_placeholder_view(data)
         placeholders = _placeholder_paths(unexpanded)
         data = _expand_root_settings(data)
-        unresolved = _unresolved_env(
-            {key: value for key, value in data.items() if key != "providers"}
-        )
+        unresolved = _unresolved_env(_root_placeholder_view(data))
         if unresolved is not None:
             raise ConfigError(f"{source}: unset environment variable: {unresolved}")
         _coerce_root_values(data, placeholders)

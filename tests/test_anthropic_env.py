@@ -276,6 +276,11 @@ class AnthropicEnvCliTests(unittest.TestCase):
                 redirect_stderr(io.StringIO()),
                 self.assertRaisesRegex(ConfigError, "ANTHROPIC_AUTH_TOKEN"),
             ):
+                # ``patch.dict`` merges without clearing: an ambient
+                # ANTHROPIC_AUTH_TOKEN from the developer's shell survives the
+                # pop above and would satisfy the credential check, sending
+                # this test to the real provider instead of failing here.
+                os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
                 run(
                     [
                         "--anthropic-env",
@@ -287,6 +292,67 @@ class AnthropicEnvCliTests(unittest.TestCase):
                         "hi",
                     ]
                 )
+
+    def test_a_bare_model_stays_on_the_env_provider(self) -> None:
+        # ``--model`` overrides the model of the environment provider. It must
+        # not let catalog inference select another vendor: with the ambient
+        # OPENAI_API_KEY neutralized, an inference to ``openai`` would fail on
+        # the missing key instead of reaching the environment endpoint.
+        _EnvHandler.requests = []
+        _EnvHandler.seen_headers = []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _EnvHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                home = root / ".MinimalCode"
+                workspace = root / "workspace"
+                workspace.mkdir()
+                settings_path = ensure_config(home)
+                before = settings_path.read_bytes()
+                port = server.server_address[1]
+                env = _env(
+                    ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}/anthropic",
+                )
+                env["ANTHROPIC_API_KEY"] = ""
+                env["OPENAI_API_KEY"] = ""
+                stdout = io.StringIO()
+                with (
+                    patch.dict(os.environ, env),
+                    redirect_stdout(stdout),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    code = run(
+                        [
+                            "--anthropic-env",
+                            "--model",
+                            "gpt-4o",
+                            "--json",
+                            "--no-session",
+                            "--home",
+                            str(home),
+                            "--cwd",
+                            str(workspace),
+                            "say hi",
+                        ]
+                    )
+
+                self.assertEqual(code, 0)
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(payload["text"], "from-env")
+                self.assertTrue(payload["completed"])
+                request = _EnvHandler.requests[0]
+                self.assertEqual(request["model"], "gpt-4o")
+                self.assertEqual(
+                    _EnvHandler.seen_headers[0].get("Authorization"),
+                    "Bearer env-token",
+                )
+                self.assertEqual(settings_path.read_bytes(), before)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

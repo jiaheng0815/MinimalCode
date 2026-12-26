@@ -318,7 +318,7 @@ def run_shell(
         requested_timeout = float(timeout)
     except (TypeError, ValueError, OverflowError):
         return {"status": "error", "message": "timeout must be a number"}
-    if math.isnan(requested_timeout):
+    if not math.isfinite(requested_timeout):
         return {"status": "error", "message": "timeout must be a number"}
     timeout = max(1.0, min(requested_timeout, MAX_TIMEOUT_SECONDS))
 

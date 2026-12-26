@@ -123,7 +123,6 @@ class ConfigTests(unittest.TestCase):
                         "openai_chat": "/chat/completions",
                         "openai_responses": "/responses",
                         "anthropic_messages": "/messages",
-                        "deepseek_web": "/chat/completion",
                     }.get(provider_config.get("protocol", "openai_chat"))
                     self.assertIsNotNone(expected, provider_config)
                     self.assertTrue(endpoint.endswith(expected), endpoint)

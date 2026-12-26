@@ -31,6 +31,7 @@ from .config import (
 from .errors import ConfigError, MinimalCodeError
 from .highlight import sanitize_terminal_text, style_activity_tag
 from .sandbox import NETWORK_POLICIES, SANDBOX_BACKENDS
+from .terminal_input import InputHistory
 
 if TYPE_CHECKING:
     from .agent import Agent, AgentResult
@@ -87,34 +88,13 @@ def _parser() -> argparse.ArgumentParser:
         "--read-only",
         action="store_true",
         help=(
-            "Keep the read-only tools (read, grep, find, read_image, web_search, "
-            "web_fetch, ocr, transcribe, and MCP tools the server marks "
-            "read-only) and refuse every tool that can change the workspace"
+            "Keep the read-only tools (read, read_range, grep, find, read_image, "
+            "web_search, web_fetch, ocr, transcribe, and MCP tools the server "
+            "marks read-only) and refuse every tool that can change the workspace"
         ),
     )
     parser.add_argument("--cwd", help="Workspace directory")
     parser.add_argument("--home", help="Config directory (default ~/.MinimalCode)")
-    parser.add_argument(
-        "--web",
-        action="store_true",
-        help=(
-            "Serve the chat web UI instead of the interactive terminal; the "
-            "page picks the API vendor, API format, model, and workspace"
-        ),
-    )
-    parser.add_argument(
-        "--web-host",
-        default="127.0.0.1",
-        metavar="HOST",
-        help="Web UI bind address (default 127.0.0.1, loopback only)",
-    )
-    parser.add_argument(
-        "--web-port",
-        type=int,
-        default=8090,
-        metavar="PORT",
-        help="Web UI port (default 8090; 0 picks a free port)",
-    )
     parser.add_argument(
         "--sandbox",
         dest="sandbox_enabled",
@@ -194,9 +174,26 @@ _MANAGEMENT_COMMANDS = (
     "shell",
 )
 
-# The wire formats a new provider may use, in the same order the web page offers
-# them. `config add-provider` validates here before the settings file does.
-_PROTOCOLS = ("openai_chat", "openai_responses", "anthropic_messages", "deepseek_web")
+# The wire formats a new provider may use. `config add-provider` validates here
+# before the settings file does.
+_PROTOCOLS = ("openai_chat", "openai_responses", "anthropic_messages")
+_INTERACTIVE_COMMANDS = (
+    "/attach",
+    "/clear",
+    "/compact",
+    "/effort",
+    "/exit",
+    "/help",
+    "/listen",
+    "/mcp",
+    "/model",
+    "/new",
+    "/quit",
+    "/say",
+    "/session",
+    "/status",
+    "/summary",
+)
 
 
 def _management_argv(argv: Sequence[str]) -> list[str] | None:
@@ -299,8 +296,8 @@ def _management_command(argv: Sequence[str]) -> int | None:
         )
         parser.add_argument("value", nargs="?")
         parser.add_argument("--home")
-        # `add-provider` is the scriptable half of the page's "custom API": a new
-        # endpoint is defined once and then selectable with --provider or /model.
+        # `add-provider` defines a new endpoint once; it is then selectable with
+        # --provider or /model.
         parser.add_argument("--base-url")
         parser.add_argument("--protocol", default="openai_chat")
         parser.add_argument("--model")
@@ -435,7 +432,10 @@ def _management_command(argv: Sequence[str]) -> int | None:
                     raise ConfigError("--context-window must be a positive integer")
                 block["context_window"] = args.context_window
                 block["context_window_auto"] = False
-                block["context_window_model"] = model
+                # An empty model ID would fail validation as "not a string";
+                # the window alone is a valid manual pin.
+                if model:
+                    block["context_window_model"] = model
             elif model:
                 window = context_window_for_model(model, provider=name)
                 if window is not None:
@@ -820,7 +820,10 @@ def _print_banner(
         print(f"session: {sanitize_terminal_text(str(session.path))}")
     if read_only:
         print("read-only: write, edit, shell, and subagent are disabled")
-    print("Type /help for commands. End a line with \\ to continue, or paste text.")
+    print(
+        "Type /help for commands. Tab completes, Up/Down recalls history; "
+        "end a line with \\ to continue, or paste text."
+    )
     if vision_enabled:
         print(f"Paste an image with {_paste_shortcut()}, then press Enter.")
 
@@ -994,7 +997,7 @@ def _switch_runtime(
     from .provider import create_provider
     from .tools import ToolRuntime
     from .vision import ProviderVisionClient
-    from .web import ProviderWebClient
+    from .web import ProviderWebClient, create_web_client
 
     provider, name, resolved_model = create_provider(
         settings,
@@ -1007,12 +1010,7 @@ def _switch_runtime(
     media_client: ProviderMediaClient | None = None
     try:
         source_name, source_config = _feature_source(settings, name, provider.config)
-        web_config = (
-            provider.config
-            if isinstance(provider.config.get("web_tools"), dict)
-            else source_config
-        )
-        web_client = ProviderWebClient(name, web_config)
+        web_client, _web_route = create_web_client(settings, name, provider.config)
         vision_client = ProviderVisionClient(
             name, provider.config, model=resolved_model
         )
@@ -1463,7 +1461,12 @@ def _read_input_line(prompt: str = "") -> str:
     return line.removesuffix("\n").removesuffix("\r")
 
 
-def _read_message(prompt: str = "> ") -> str:
+def _read_message(
+    prompt: str = "> ",
+    *,
+    history: InputHistory | None = None,
+    commands: Sequence[str] = (),
+) -> str:
     """Read one message, keeping pasted lines and manual continuations.
 
     A trailing backslash continues the message on the next line; ``\\\\`` at the
@@ -1480,7 +1483,12 @@ def _read_message(prompt: str = "> ") -> str:
     if interactive:
         from .terminal_input import read_message
 
-        return read_message(prompt)
+        options: dict[str, Any] = {}
+        if history is not None:
+            options["history"] = history
+        if commands:
+            options["commands"] = tuple(commands)
+        return read_message(prompt, **options)
     line = _read_input_line(prompt)
     if _PASTE_START in line:
         return _read_paste(line)
@@ -1593,12 +1601,20 @@ def _chat_loop(
     args: argparse.Namespace,
     settings: Settings,
     store: SessionStore,
+    *,
+    history: InputHistory | None = None,
 ) -> int:
     from .tools import ToolRuntime
 
+    if history is None:
+        history = InputHistory(settings.home / "history.jsonl")
     while True:
         try:
-            text = _read_message("> ")
+            text = _read_message(
+                "> ",
+                history=history,
+                commands=_INTERACTIVE_COMMANDS,
+            )
         except EOFError:
             print()
             return 0
@@ -1623,7 +1639,11 @@ def _chat_loop(
                 file=sys.stderr,
             )
             try:
-                text = _read_message("> ")
+                text = _read_message(
+                    "> ",
+                    history=history,
+                    commands=_INTERACTIVE_COMMANDS,
+                )
             except EOFError:
                 print()
                 return 0
@@ -1635,6 +1655,8 @@ def _chat_loop(
         text = text.strip()
         if not text and image is None:
             continue
+        if text:
+            history.add(text)
         command = text.lower()
         head = command.split(maxsplit=1)[0] if command else ""
         if command in {"/exit", "/quit"}:
@@ -1733,7 +1755,15 @@ def _chat_loop(
                 "/new  /clear  /compact  /summary  /session  /status  "
                 "/model  /effort  /mcp  /attach  /listen  /say  /exit"
             )
-            print("multiline: end a line with \\ to continue, or paste a block")
+            print(
+                "multiline: end a line with \\ to continue, paste a block, "
+                "or press Ctrl+Enter"
+            )
+            print(
+                "editing: Tab completes commands; Up/Down recalls history; "
+                "Ctrl+Left/Right moves by word; Ctrl+U/K trims a line; "
+                "Ctrl+W deletes a word"
+            )
             print(
                 f"image: paste with {_paste_shortcut()}, then Enter "
                 "(needs provider vision)"
@@ -1801,7 +1831,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     from .shell import detect_shell
     from .tools import ToolRuntime
     from .vision import ProviderVisionClient
-    from .web import ProviderWebClient
+    from .web import create_web_client
 
     cwd = _resolve_cwd(args.cwd)
     settings = load_settings(args.home)
@@ -1810,28 +1840,6 @@ def run(argv: Sequence[str] | None = None) -> int:
         settings = load_settings(args.home, require_file=True)
     _apply_sandbox_overrides(settings, args)
     env_config = _apply_anthropic_env(settings, args) if args.anthropic_env else None
-    if args.web:
-        if prompt:
-            parser.error("--web cannot be combined with a prompt")
-        if args.session or args.continue_session:
-            parser.error("--web cannot be combined with --session or --continue")
-        if not 0 <= args.web_port <= 65535:
-            parser.error("--web-port must be from 0 to 65535")
-        from .webui import serve
-
-        # The page owns provider, model, and workspace from here on; the CLI
-        # values below are only the initial selection.
-        return serve(
-            settings,
-            cwd,
-            host=args.web_host,
-            port=args.web_port,
-            provider=args.provider,
-            model=args.model,
-            thinking=args.thinking or (env_config.thinking if env_config else None),
-            read_only=args.read_only,
-            save_session=not args.no_session,
-        )
     shell = detect_shell(settings.get("shell.path"))
     provider = None
     web_client = None
@@ -1878,6 +1886,11 @@ def run(argv: Sequence[str] | None = None) -> int:
         provider_override = args.provider or (
             recorded_provider if use_recorded else None
         )
+        if provider_override is None and env_config is not None:
+            # ``--anthropic-env`` installed the provider in memory already; a
+            # bare --model must not let catalog inference move the request to
+            # another vendor that this run never asked for.
+            provider_override = env_config.provider
         model_override = args.model
         if (
             model_override is None
@@ -1909,12 +1922,9 @@ def run(argv: Sequence[str] | None = None) -> int:
         source_name, source_config = _feature_source(
             settings, provider_name, provider.config
         )
-        web_config = (
-            provider.config
-            if isinstance(provider.config.get("web_tools"), dict)
-            else source_config
+        web_client, _web_route = create_web_client(
+            settings, provider_name, provider.config
         )
-        web_client = ProviderWebClient(provider_name, web_config)
         vision_client = ProviderVisionClient(
             provider_name, provider.config, model=model
         )

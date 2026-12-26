@@ -33,6 +33,7 @@ _ACTIONS = frozenset(
         "scroll",
         "drag",
         "set_value",
+        "wait",
     }
 )
 _BROWSER_APPS = frozenset(
@@ -47,6 +48,9 @@ _BROWSER_APPS = frozenset(
     }
 )
 _VISION_CACHE_SIZE = 16
+_WAIT_DEFAULT_MS = 5_000
+_WAIT_MAX_MS = 30_000
+_WAIT_POLL_SECONDS = 0.1
 
 
 @dataclass(slots=True)
@@ -171,13 +175,35 @@ class ComputerToolsMixin:
                 "element_count": len(state.elements),
                 "truncated": state.tree_truncated or tree.endswith("<tree truncated>"),
             },
+            "coordinates": {
+                "origin": "window_top_left",
+                "units": "window_pixels",
+                "window_width": max(0, state.window.bounds.width),
+                "window_height": max(0, state.window.bounds.height),
+            },
         }
         if state.screenshot:
+            scale_x = (
+                state.window.bounds.width / state.screenshot_width
+                if state.screenshot_width > 0
+                else 1.0
+            )
+            scale_y = (
+                state.window.bounds.height / state.screenshot_height
+                if state.screenshot_height > 0
+                else 1.0
+            )
             result["screenshot"] = {
                 "width": state.screenshot_width,
                 "height": state.screenshot_height,
+                "window_width": state.window.bounds.width,
+                "window_height": state.window.bounds.height,
+                "scale_x": round(scale_x, 6),
+                "scale_y": round(scale_y, 6),
                 "sha256": hashlib.sha256(state.screenshot).hexdigest()[:16],
             }
+            result["coordinates"]["screenshot_scale_x"] = round(scale_x, 6)
+            result["coordinates"]["screenshot_scale_y"] = round(scale_y, 6)
         return result
 
     def _describe_computer_screenshot(
@@ -196,10 +222,21 @@ class ComputerToolsMixin:
             "For controls that are not clear from the accessibility tree, "
             "include approximate [x,y] center coordinates."
         )
+        window_width = max(1, state.window.bounds.width)
+        window_height = max(1, state.window.bounds.height)
+        screenshot_width = max(1, state.screenshot_width)
+        screenshot_height = max(1, state.screenshot_height)
+        scale_x = window_width / screenshot_width
+        scale_y = window_height / screenshot_height
         question = (
             "Inspect this application window as a GUI automation screenshot. "
-            f"The image is {state.screenshot_width}x{state.screenshot_height} "
-            f"pixels with the origin at the top-left. {instruction}"
+            f"The supplied image is {screenshot_width}x{screenshot_height} pixels "
+            f"and represents a {window_width}x{window_height} target window with "
+            "the origin at the top-left. Report any [x,y] coordinates in original "
+            "target-window pixels, never scaled screenshot pixels: multiply a "
+            f"screenshot coordinate by ({scale_x:.6f}, {scale_y:.6f}) and round "
+            f"to the nearest integer inside 0..{window_width - 1} and "
+            f"0..{window_height - 1}. {instruction}"
         )
         cache_key = (hashlib.sha256(state.screenshot).hexdigest(), question)
         cached = self._computer_vision_cache.get(cache_key)
@@ -270,6 +307,63 @@ class ComputerToolsMixin:
         return {"action": action, "applied": applied, "observation": observation}
 
     @staticmethod
+    def _matches_observation(state: ComputerObservation, expected: str) -> bool:
+        needle = expected.casefold()
+        return any(
+            needle in value.casefold()
+            for value in (
+                state.tree,
+                state.focused_element,
+                state.selected_text,
+                state.window.title,
+            )
+        )
+
+    def _wait_for_observation(
+        self,
+        backend: ComputerBackend,
+        state: ComputerObservation,
+        *,
+        expected: str | None,
+        timeout_ms: int,
+        vision: bool,
+        vision_prompt: str | None,
+        screenshot: bool,
+    ) -> dict[str, Any]:
+        """Poll accessibility state until text appears or a bounded deadline ends."""
+        started = time.monotonic()
+        matched = expected is None or self._matches_observation(state, expected)
+        deadline = started + timeout_ms / 1000
+        while not matched and timeout_ms > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(_WAIT_POLL_SECONDS, remaining))
+            state = backend.observe(
+                state.window.id,
+                max_depth=self.computer_max_depth,
+                max_nodes=self.computer_max_nodes,
+                screenshot=False,
+            )
+            if expected is not None and self._matches_observation(state, expected):
+                matched = True
+                break
+        waited_ms = max(0, round((time.monotonic() - started) * 1000))
+        observation = self._new_observation(
+            state.window.id,
+            vision=vision,
+            vision_prompt=vision_prompt,
+            screenshot=screenshot,
+        )
+        return {
+            "action": "wait",
+            "matched": matched,
+            "text": expected,
+            "waited_ms": waited_ms,
+            "observation": observation,
+        }
+
+    @staticmethod
     def _require_int(value: Any, label: str) -> int:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ToolError(f"{label} must be an integer")
@@ -307,6 +401,7 @@ class ComputerToolsMixin:
         vision_prompt: str | None = None,
         screenshot: bool | None = None,
         url: str | None = None,
+        timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Observe or control a Windows application window."""
         if action not in _ACTIONS:
@@ -396,6 +491,37 @@ class ComputerToolsMixin:
                     screenshot=should_capture,
                 )
             }
+        if action == "wait":
+            expected = None
+            if text is not None:
+                if not isinstance(text, str) or not text.strip():
+                    raise ToolError(
+                        "wait text must be a non-empty string when provided"
+                    )
+                expected = text.strip()
+            wait_timeout = _WAIT_DEFAULT_MS if timeout_ms is None else timeout_ms
+            wait_timeout = self._require_int(wait_timeout, "timeout_ms")
+            if not 0 <= wait_timeout <= _WAIT_MAX_MS:
+                raise ToolError("timeout_ms must be from 0 to 30000")
+            state = self._consume_observation(
+                observation_id,
+                window_id=(
+                    self._require_int(window_id, "window_id")
+                    if window_id is not None
+                    else None
+                ),
+            )
+            should_describe = bool(vision) and self.computer_vision
+            should_capture = should_describe or screenshot is True
+            return self._wait_for_observation(
+                backend,
+                state,
+                expected=expected,
+                timeout_ms=wait_timeout,
+                vision=should_describe,
+                vision_prompt=vision_prompt,
+                screenshot=should_capture,
+            )
 
         state = self._consume_observation(
             observation_id,
@@ -493,10 +619,19 @@ class ComputerToolsMixin:
                 raise ToolError("key requires a non-empty key chord")
             backend.press_key(state.window.id, key)
         elif action == "scroll":
-            if x is None or y is None:
-                raise ToolError("scroll requires x and y")
-            x = self._require_int(x, "x")
-            y = self._require_int(y, "y")
+            if element_index is not None and (x is not None or y is not None):
+                raise ToolError("scroll accepts element_index or x/y, not both")
+            if element_index is not None:
+                element_index = self._require_int(element_index, "element_index")
+                element = state.elements.get(element_index)
+                if element is None:
+                    raise ToolError("element_index is not in the current observation")
+                x, y = self._element_center(state, element)
+            else:
+                if x is None or y is None:
+                    raise ToolError("scroll requires element_index or both x and y")
+                x = self._require_int(x, "x")
+                y = self._require_int(y, "y")
             scroll_x = self._require_int(scroll_x, "scroll_x")
             scroll_y = self._require_int(scroll_y, "scroll_y")
             if scroll_x == 0 and scroll_y == 0:

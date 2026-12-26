@@ -364,9 +364,9 @@ class ToolRuntime(
             tool = WEB_SEARCH_TOOL if name == "web_search" else READ_URL_TOOL
             raise ToolError(
                 f"{name} is handled by the server-side tool {tool}; "
-                "this call was not sent to the Search/Fetch API "
-                "(set providers.<name>.server_tools.enabled=false and "
-                "web_tools.enabled=true to use the standalone API)"
+                "this call was not sent to the local web client "
+                "(change top-level web_tools.provider or disable web_tools to "
+                "use another route)"
             )
         return handler(**arguments)
 

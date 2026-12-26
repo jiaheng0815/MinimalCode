@@ -346,6 +346,9 @@ COMPUTER_SCHEMA: dict[str, Any] = {
             "window. Use action='open_url', then action='list' and "
             "action='observe'. Every input action must use the latest "
             "observation_id, performs one action, and returns a fresh observation. "
+            "Use action='wait' after triggering asynchronous UI work when text "
+            "must appear in the new tree; it polls bounded time and returns a fresh "
+            "observation even on timeout. "
             "Observe captures a screenshot and uses the configured vision model by "
             "default. Input actions refresh accessibility without a screenshot "
             "unless screenshot=true or vision=true. Never automate terminals, "
@@ -370,6 +373,7 @@ COMPUTER_SCHEMA: dict[str, Any] = {
                         "scroll",
                         "drag",
                         "set_value",
+                        "wait",
                     ],
                 },
                 "window_id": {"type": "integer", "minimum": 1},
@@ -379,7 +383,14 @@ COMPUTER_SCHEMA: dict[str, Any] = {
                     "description": "Absolute HTTP or HTTPS URL for open_url",
                 },
                 "observation_id": {"type": "string"},
-                "element_index": {"type": "integer", "minimum": 1},
+                "element_index": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": (
+                        "Element from the current observation, or the scroll target "
+                        "when used with action=scroll"
+                    ),
+                },
                 "x": {"type": "integer", "minimum": 0},
                 "y": {"type": "integer", "minimum": 0},
                 "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
@@ -425,6 +436,13 @@ COMPUTER_SCHEMA: dict[str, Any] = {
                     ),
                 },
                 "vision_prompt": {"type": ["string", "null"]},
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 30000,
+                    "default": 5000,
+                    "description": "Maximum action=wait polling time",
+                },
             },
             "required": ["action"],
             "additionalProperties": False,

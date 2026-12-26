@@ -42,6 +42,11 @@ class FakeComputerBackend:
         self.observations = 0
         self.screenshots = 0
         self.calls: list[tuple] = []
+        self.tree = (
+            '1 Window "Notes - Notepad"\n'
+            '  2 Document "Text editor"\n'
+            '    3 Edit "Text editor"'
+        )
 
     def list_windows(self):
         return [self.window]
@@ -73,11 +78,7 @@ class FakeComputerBackend:
             screenshot=_PNG if screenshot else b"",
             screenshot_width=800,
             screenshot_height=600,
-            tree=(
-                '1 Window "Notes - Notepad"\n'
-                '  2 Document "Text editor"\n'
-                '    3 Edit "Text editor"'
-            ),
+            tree=self.tree,
             focused_element='ControlType.Edit "Text editor"',
             selected_text="",
             elements={
@@ -204,6 +205,12 @@ class ComputerToolTests(unittest.TestCase):
             computer=runtime.computer_enabled,
         )
         self.assertIn("computer", {item["function"]["name"] for item in schemas})
+        computer = next(
+            item for item in schemas if item["function"]["name"] == "computer"
+        )
+        properties = computer["function"]["parameters"]["properties"]
+        self.assertIn("wait", properties["action"]["enum"])
+        self.assertEqual(properties["timeout_ms"]["maximum"], 30000)
 
         disabled, _, _ = self.runtime(enabled=False)
         self.assertFalse(disabled.computer_enabled)
@@ -241,6 +248,12 @@ class ComputerToolTests(unittest.TestCase):
         self.assertEqual(observation["window"]["title"], "Notes - Notepad")
         self.assertIn('Edit "Text editor"', observation["accessibility"]["tree"])
         self.assertEqual(observation["screenshot"]["width"], 800)
+        self.assertEqual(observation["screenshot"]["scale_x"], 1.0)
+        self.assertEqual(observation["coordinates"]["origin"], "window_top_left")
+        self.assertEqual(
+            observation["coordinates"]["window_width"],
+            observation["window"]["bounds"]["width"],
+        )
         self.assertEqual(
             observation["vision"]["description"],
             "Notepad is open with an empty text editor.",
@@ -251,6 +264,36 @@ class ComputerToolTests(unittest.TestCase):
         self.assertIn("coordinates", vision.calls[0][2] or "")
         self.assertEqual(backend.observations, 1)
         self.assertEqual(backend.screenshots, 1)
+
+    def test_scaled_screenshots_report_and_prompt_with_window_coordinates(self) -> None:
+        class ScaledBackend(FakeComputerBackend):
+            def observe(self, window_id, *, max_depth, max_nodes, screenshot=True):
+                state = super().observe(
+                    window_id,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                    screenshot=screenshot,
+                )
+                return replace(
+                    state,
+                    screenshot_width=400,
+                    screenshot_height=300,
+                )
+
+        runtime, _, vision = self.runtime()
+        runtime.computer_backend = ScaledBackend()
+
+        observation = runtime.computer("observe", window_id=4242)["observation"]
+
+        self.assertEqual(observation["screenshot"]["width"], 400)
+        self.assertEqual(observation["screenshot"]["window_width"], 800)
+        self.assertEqual(observation["screenshot"]["scale_x"], 2.0)
+        self.assertEqual(observation["screenshot"]["scale_y"], 2.0)
+        question = vision.calls[0][2] or ""
+        self.assertIn("400x300", question)
+        self.assertIn("800x600", question)
+        self.assertIn("multiply", question)
+        self.assertIn("original target-window pixels", question)
 
     def test_open_url_is_native_and_returns_current_windows(self) -> None:
         runtime, backend, _ = self.runtime(app="chrome")
@@ -426,6 +469,163 @@ class ComputerToolTests(unittest.TestCase):
                     result["observation"]["observation_id"],
                     observation["observation_id"],
                 )
+
+    def test_scroll_can_target_an_accessibility_element(self) -> None:
+        runtime, backend, _ = self.runtime()
+        observation = runtime.computer(
+            "observe",
+            window_id=4242,
+            vision=False,
+        )["observation"]
+
+        result = runtime.computer(
+            "scroll",
+            observation_id=observation["observation_id"],
+            element_index=3,
+            scroll_y=2,
+            vision=False,
+        )
+
+        self.assertTrue(result["applied"])
+        # Element bounds are screen coordinates (120,250,500,300); the window
+        # starts at (100,200), so its center is window-local (270,200).
+        self.assertIn(("scroll", 4242, 270, 200, 0, 2), backend.calls)
+        self.assertNotEqual(
+            result["observation"]["observation_id"],
+            observation["observation_id"],
+        )
+
+        with self.assertRaisesRegex(ToolError, "not both"):
+            runtime.computer(
+                "scroll",
+                observation_id=result["observation"]["observation_id"],
+                element_index=3,
+                x=10,
+                y=20,
+                scroll_y=1,
+            )
+
+    def test_wait_polls_until_text_appears_and_returns_a_fresh_observation(
+        self,
+    ) -> None:
+        class DelayedBackend(FakeComputerBackend):
+            def observe(self, window_id, *, max_depth, max_nodes, screenshot=True):
+                state = super().observe(
+                    window_id,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                    screenshot=screenshot,
+                )
+                if self.observations >= 3:
+                    return replace(state, tree=state.tree + '\n    4 Status "Saved"')
+                return state
+
+        runtime, backend, _ = self.runtime()
+        runtime.computer_backend = backend = DelayedBackend()
+        observation = runtime.computer(
+            "observe",
+            window_id=4242,
+            vision=False,
+        )["observation"]
+        clock = [0.0]
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (
+            patch(
+                "minimalcode.tools.computer.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch("minimalcode.tools.computer.time.sleep", side_effect=sleep),
+        ):
+            result = runtime.computer(
+                "wait",
+                observation_id=observation["observation_id"],
+                text="saved",
+                timeout_ms=500,
+                vision=False,
+            )
+
+        self.assertTrue(result["matched"])
+        self.assertEqual(result["text"], "saved")
+        self.assertEqual(result["waited_ms"], 200)
+        self.assertEqual(backend.observations, 4)
+        self.assertIn('Status "Saved"', result["observation"]["accessibility"]["tree"])
+        self.assertNotEqual(
+            result["observation"]["observation_id"],
+            observation["observation_id"],
+        )
+
+    def test_wait_timeout_returns_unmatched_state_without_stale_token(self) -> None:
+        runtime, _backend, _ = self.runtime()
+        observation = runtime.computer(
+            "observe",
+            window_id=4242,
+            vision=False,
+        )["observation"]
+        clock = [0.0]
+
+        def sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (
+            patch(
+                "minimalcode.tools.computer.time.monotonic",
+                side_effect=lambda: clock[0],
+            ),
+            patch("minimalcode.tools.computer.time.sleep", side_effect=sleep),
+        ):
+            result = runtime.computer(
+                "wait",
+                observation_id=observation["observation_id"],
+                text="never appears",
+                timeout_ms=250,
+                vision=False,
+            )
+
+        self.assertFalse(result["matched"])
+        self.assertEqual(result["waited_ms"], 250)
+        self.assertEqual(
+            result["observation"]["observation_id"], runtime._computer_observed.token
+        )
+        self.assertNotEqual(
+            result["observation"]["observation_id"],
+            observation["observation_id"],
+        )
+
+    def test_wait_validates_bounds_before_consuming_the_observation(self) -> None:
+        runtime, backend, _ = self.runtime()
+        observation = runtime.computer(
+            "observe",
+            window_id=4242,
+            vision=False,
+        )["observation"]
+        token = observation["observation_id"]
+
+        for timeout in (-1, 30001, True):
+            with (
+                self.subTest(timeout=timeout),
+                self.assertRaisesRegex(ToolError, "timeout_ms"),
+            ):
+                runtime.computer(
+                    "wait",
+                    observation_id=token,
+                    timeout_ms=timeout,
+                )
+        with self.assertRaisesRegex(ToolError, "non-empty"):
+            runtime.computer("wait", observation_id=token, text="   ")
+
+        before = backend.observations
+        result = runtime.computer(
+            "wait",
+            observation_id=token,
+            timeout_ms=0,
+            vision=False,
+        )
+        self.assertTrue(result["matched"])
+        self.assertEqual(result["waited_ms"], 0)
+        self.assertEqual(backend.observations, before + 1)
 
     def test_typing_requires_a_focused_element(self) -> None:
         runtime, _backend, _ = self.runtime()

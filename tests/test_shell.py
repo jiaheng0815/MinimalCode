@@ -108,15 +108,17 @@ class ShellTests(unittest.TestCase):
     def test_invalid_timeout_returns_an_error(self) -> None:
         shell = detect_shell()
         with tempfile.TemporaryDirectory() as temp:
-            result = run_shell(
-                "echo hello",
-                shell=shell,
-                cwd=Path(temp),
-                timeout=float("nan"),
-                max_output_chars=1000,
-            )
-        self.assertEqual(result["status"], "error")
-        self.assertIn("timeout", str(result["message"]))
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(timeout=value):
+                    result = run_shell(
+                        "echo hello",
+                        shell=shell,
+                        cwd=Path(temp),
+                        timeout=value,
+                        max_output_chars=1000,
+                    )
+                    self.assertEqual(result["status"], "error")
+                    self.assertIn("timeout", str(result["message"]))
 
     def test_truncation_keeps_head_and_tail(self) -> None:
         text = "A" * 100 + "B" * 100

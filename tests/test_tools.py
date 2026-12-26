@@ -1032,9 +1032,21 @@ class ToolTests(unittest.TestCase):
         self.assertIn("append_file", message)
         self.assertIn("here-string", message)
 
-    def test_shell_rejects_nan_timeout(self) -> None:
-        with self.assertRaisesRegex(ToolError, "timeout"):
-            self.tools.shell("echo hi", timeout=float("nan"))
+    def test_shell_rejects_non_finite_timeout(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with (
+                self.subTest(timeout=value),
+                self.assertRaisesRegex(ToolError, "timeout"),
+            ):
+                self.tools.shell("echo hi", timeout=value)
+
+    def test_subagent_rejects_non_finite_timeout(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with (
+                self.subTest(timeout=value),
+                self.assertRaisesRegex(ToolError, "timeout"),
+            ):
+                self.tools.subagent("inspect", timeout=value)
 
     def test_shell_timeout_is_capped_by_configuration(self) -> None:
         self.tools.shell_timeout = 120

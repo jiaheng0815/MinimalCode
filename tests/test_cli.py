@@ -417,7 +417,9 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / ".MinimalCode"
             ensure_config(home)
-            with redirect_stdout(io.StringIO()):
+            # The deepseek preset has no default model, so ``set-provider``
+            # warns on stderr; keep that message out of the test log.
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(
                     run(["config", "set-model", "new-model", "--home", str(home)]),
                     0,
@@ -533,6 +535,33 @@ class CliTests(unittest.TestCase):
             self.assertEqual(block["context_window"], 1_047_576)
             self.assertIs(block["context_window_auto"], True)
             self.assertEqual(block["context_window_model"], "gpt-4.1")
+
+    def test_config_add_provider_pins_a_window_without_a_model(self) -> None:
+        # ``--context-window`` on its own is a valid manual pin: the empty
+        # model ID must not be written as ``context_window_model`` (which the
+        # validator would reject) nor derived from the catalog.
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / ".MinimalCode"
+            ensure_config(home)
+            with redirect_stdout(io.StringIO()):
+                run(
+                    [
+                        "config",
+                        "add-provider",
+                        "gateway",
+                        "--base-url",
+                        "https://gateway.example.com/v1",
+                        "--context-window",
+                        "32768",
+                        "--home",
+                        str(home),
+                    ]
+                )
+            block = load_settings(home, require_file=True).data["providers"]["gateway"]
+            self.assertEqual(block["context_window"], 32_768)
+            self.assertIs(block["context_window_auto"], False)
+            self.assertNotIn("context_window_model", block)
+            self.assertNotIn("model", block)
 
     def test_config_add_provider_refuses_a_duplicate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1614,6 +1643,47 @@ class StdioEncodingTests(unittest.TestCase):
 
 
 class SlashLikePasteTests(unittest.TestCase):
+    def test_interactive_loop_persists_prompts_and_commands_in_history(self) -> None:
+        class FakeAgent:
+            session = SimpleNamespace(path=None)
+
+            def run(self, text: str) -> AgentResult:
+                return AgentResult(text="ok", completed=True)
+
+        settings = self._settings_for_agent()
+        history_path = settings.home / "history.jsonl"
+        from minimalcode.terminal_input import InputHistory
+
+        history = InputHistory(history_path)
+        args = SimpleNamespace(quiet=True, json_output=False, no_session=True)
+        answers = iter(["first prompt", "/help"])
+
+        def read(*_args, **_kwargs) -> str:
+            try:
+                return next(answers)
+            except StopIteration as exc:
+                raise EOFError from exc
+
+        from minimalcode.cli import _chat_loop
+
+        with (
+            patch("minimalcode.cli._read_message", side_effect=read),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            _chat_loop(
+                FakeAgent(),
+                args,
+                settings,
+                None,
+                history=history,
+            )
+
+        self.assertEqual(
+            InputHistory(history_path).entries,
+            ("first prompt", "/help"),
+        )
+
     def test_multiline_paste_starting_with_slash_reaches_the_model(self) -> None:
         # `/dev/null 相关脚本` typed or pasted into the REPL used to be dropped
         # as an unknown command instead of being sent to the model.
@@ -1645,66 +1715,3 @@ class SlashLikePasteTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         return load_settings(Path(temp.name) / ".MinimalCode")
-
-
-class WebModeTests(unittest.TestCase):
-    """`--web` hands the same settings to the browser instead of the terminal."""
-
-    def setUp(self) -> None:
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name) / ".MinimalCode"
-
-    def _run(self, argv: list[str]) -> int:
-        with patch.object(sys.stdin, "isatty", return_value=True):
-            return run([*argv, "--home", str(self.home)])
-
-    def test_web_mode_serves_the_page_instead_of_a_turn(self) -> None:
-        calls: list[tuple] = []
-
-        def fake_serve(settings, workspace, **kwargs):
-            calls.append((settings, workspace, kwargs))
-            return 0
-
-        with patch("minimalcode.webui.serve", fake_serve):
-            code = self._run(["--web", "--model", "some-model"])
-        self.assertEqual(code, 0)
-        self.assertEqual(len(calls), 1)
-        settings, workspace, kwargs = calls[0]
-        self.assertEqual(workspace, Path.cwd().resolve())
-        self.assertEqual(kwargs["model"], "some-model")
-        self.assertIsNone(kwargs["thinking"])
-        self.assertEqual(kwargs["host"], "127.0.0.1")
-        self.assertEqual(kwargs["port"], 8090)
-        self.assertFalse(kwargs["read_only"])
-        self.assertTrue((self.home / "settings.json").exists())
-        # ``home_dir`` resolves the home, and the CI temp directory is spelled
-        # differently before and after that: macOS resolves ``/var`` to
-        # ``/private/var`` and Windows resolves the 8.3 ``RUNNER~1`` to the long
-        # ``runneradmin``. Compare against the same canonical spelling instead of
-        # the path the test happened to build.
-        self.assertEqual(settings.source, self.home.resolve() / "settings.json")
-
-    def test_web_mode_forwards_the_thinking_override(self) -> None:
-        calls: list[tuple] = []
-
-        def fake_serve(settings, workspace, **kwargs):
-            calls.append((settings, workspace, kwargs))
-            return 0
-
-        with patch("minimalcode.webui.serve", fake_serve):
-            code = self._run(["--web", "--thinking", "high"])
-
-        self.assertEqual(code, 0)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][2]["thinking"], "high")
-
-    def test_web_mode_rejects_a_prompt_or_a_session(self) -> None:
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self._run(["--web", "hello"])
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self._run(["--web", "--session", "abc"])
-
-    def test_web_port_is_validated(self) -> None:
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self._run(["--web", "--web-port", "70000"])

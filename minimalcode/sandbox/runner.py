@@ -212,7 +212,7 @@ class SandboxRunner:
                 "shell": shell_label,
                 "message": "timeout must be a number",
             }
-        if math.isnan(requested_timeout):
+        if not math.isfinite(requested_timeout):
             return {
                 "status": "error",
                 "shell": shell_label,

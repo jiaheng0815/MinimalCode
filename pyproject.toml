@@ -28,9 +28,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff==0.17.3"]
-# Only the `deepseek_web` protocol needs a wasm runtime: it solves the endpoint's
-# proof-of-work with DeepSeek's own module. Everything else stays httpx2-only.
-deepseek-web = ["wasmtime>=20"]
 
 [project.scripts]
 minimalcode = "minimalcode.cli:main"
@@ -50,8 +47,6 @@ include = ["minimalcode*"]
 minimalcode = [
   "defaults.json",
   "computer_use/*.ps1",
-  "provider/sha3_wasm_bg.wasm",
-  "webui/assets/*",
 ]
 
 [tool.ruff]

@@ -170,23 +170,16 @@ class SplitFeatureTests(unittest.TestCase):
         self.assertFalse(result["safety"])
         self.assertIn("DeepSeek", result["active_reason"])
 
-    def test_one_provider_uses_the_agent_web_path(self) -> None:
+    def test_one_provider_uses_the_deepseek_server_web_path(self) -> None:
         result = features(_deepseek())
         self.assertTrue(result["active"])
         self.assertTrue(result["documents"])
-        self.assertFalse(result["web_search"])
-        self.assertFalse(result["read_url"])
+        self.assertTrue(result["web_search"])
+        self.assertTrue(result["read_url"])
         self.assertTrue(result["search_api"])
         self.assertTrue(result["fetch_api"])
         self.assertTrue(result["safety"])
         self.assertEqual(result["active_reason"], "")
-
-    def test_the_web_app_protocol_explains_itself(self) -> None:
-        result = features(
-            _deepseek(protocol="deepseek_web", base_url="https://chat.deepseek.com")
-        )
-        self.assertFalse(result["active"])
-        self.assertIn("web-app", result["active_reason"])
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -117,6 +118,33 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(str(requests[0].url), "https://gateway.test/v1/models")
         self.assertEqual(requests[0].headers["authorization"], "Bearer secret")
 
+    def test_remote_lookup_keeps_one_deadline_across_native_probes(self) -> None:
+        requests: list[httpx2.Request] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            requests.append(request)
+            if len(requests) == 1:
+                time.sleep(0.2)
+                return httpx2.Response(200, json={"data": [{"id": "other-model"}]})
+            return httpx2.Response(
+                200,
+                json={"model_info": {"context_length": 65_536}},
+            )
+
+        window = fetch_model_context(
+            "ollama",
+            {"base_url": "http://localhost:11434/v1"},
+            "house-model",
+            transport=httpx2.MockTransport(handler),
+            timeout_seconds=1.0,
+        )
+
+        self.assertEqual(window, 65_536)
+        self.assertEqual(len(requests), 2)
+        timeouts = requests[1].extensions.get("timeout")
+        self.assertIsInstance(timeouts, dict)
+        self.assertLess(timeouts["read"], 0.95)
+
     def test_remote_lookup_ignores_an_invalid_endpoint(self) -> None:
         self.assertIsNone(
             fetch_model_context(
@@ -126,6 +154,17 @@ class ModelCatalogTests(unittest.TestCase):
                     "api_key": "secret",
                 },
                 "house-model",
+            )
+        )
+        self.assertIsNone(
+            fetch_model_context(
+                "gateway",
+                {
+                    "base_url": "https://gateway.test/v1",
+                    "api_key": "secret",
+                },
+                "house-model",
+                timeout_seconds=float("inf"),
             )
         )
 

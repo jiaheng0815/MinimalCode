@@ -106,4 +106,13 @@ def create_provider(
         thinking=effective_thinking,
         transport=transport,
     )
+    # The web-search route lives outside the chat provider. A DeepSeek API
+    # chat using DeepSeek search gets the built-in free server tools; every
+    # other choice uses the local web client and clears any server-side
+    # declarations first.
+    from ..web import resolve_web_tools
+
+    route = resolve_web_tools(settings, name, config)
+    provider.set_server_tools(route.server_tools if route.mode == "server" else ())
+    return provider, name, effective_model
     return provider, name, effective_model

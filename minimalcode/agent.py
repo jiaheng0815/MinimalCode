@@ -602,9 +602,13 @@ class Agent:
         The clock starts on the first answer or reasoning delta and stops at
         ``_finish_delta``: prompt processing and tool execution are excluded so
         the speed reflects streaming, not the whole turn.
+
+        ``perf_counter`` rather than ``monotonic``: on Windows, Python's
+        ``monotonic`` ticks at 15.625 ms (GetTickCount64), so a fast stream
+        would measure as 0 s and report 0 tok/s.
         """
         if self._stream_started is None:
-            self._stream_started = time.monotonic()
+            self._stream_started = time.perf_counter()
 
     def _write_delta(self, text: str) -> None:
         # Close the reasoning block first, so the answer never continues on the
@@ -630,7 +634,7 @@ class Agent:
 
     def _finish_delta(self) -> None:
         if self._stream_started is not None:
-            self._stream_seconds += time.monotonic() - self._stream_started
+            self._stream_seconds += time.perf_counter() - self._stream_started
             self._stream_started = None
         self._close_thinking()
         if self._highlighter is not None:
@@ -1039,7 +1043,7 @@ class Agent:
         # Close a span the provider never finished, so an interrupted stream
         # still contributes its time instead of leaking into the next run.
         if self._stream_started is not None:
-            self._stream_seconds += time.monotonic() - self._stream_started
+            self._stream_seconds += time.perf_counter() - self._stream_started
             self._stream_started = None
         return AgentResult(
             text=final_text,

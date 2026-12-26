@@ -1,4 +1,4 @@
-"""Provider client shared by the Chat, Responses, Anthropic, and web mixins."""
+"""Provider client shared by the Chat, Responses, and Anthropic mixins."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from ..errors import ProviderError
 from ..httpclient import build_client, build_headers
 from .anthropic import AnthropicProtocolMixin
 from .chat import ChatProtocolMixin
-from .deepseek_web import CHAT_PATH, DeepSeekWebProtocolMixin
 from .responses import ResponsesProtocolMixin
 from .transport import TransportMixin
 from .types import ProviderReply
@@ -25,7 +24,6 @@ class OpenAICompatibleProvider(
     ChatProtocolMixin,
     ResponsesProtocolMixin,
     AnthropicProtocolMixin,
-    DeepSeekWebProtocolMixin,
 ):
     """HTTP client for OpenAI Chat/Responses and Anthropic Messages APIs."""
 
@@ -40,18 +38,15 @@ class OpenAICompatibleProvider(
     ):
         protocol = str(config.get("protocol", "openai_chat"))
         # Unknown names are rejected rather than defaulted to Chat: the dialects
-        # need different payload keys and parsers, so a fallback would send a
-        # request the server rejects or we misparse.
         if protocol not in {
             "openai_chat",
             "openai_responses",
             "anthropic_messages",
-            "deepseek_web",
         }:
             raise ProviderError(
                 f"provider {name!r} uses unsupported protocol {protocol!r}; "
-                "expected 'openai_chat', 'openai_responses', "
-                "'anthropic_messages', or 'deepseek_web'"
+                "expected 'openai_chat', 'openai_responses', or "
+                "'anthropic_messages'"
             )
         self.name = name
         self.config = config
@@ -89,11 +84,7 @@ class OpenAICompatibleProvider(
         # including the implicit tools used by `title` and `safety_check`.
         # Keep the public tool name stable for tools.allow, dispatch, and
         # sessions, but use a non-reserved name on every wire representation.
-        self._tool_aliases = (
-            {"find": "minimalcode_find"}
-            if deepseek_api and protocol != "deepseek_web"
-            else {}
-        )
+        self._tool_aliases = {"find": "minimalcode_find"} if deepseek_api else {}
         self._reverse_tool_aliases = {
             wire: canonical for canonical, wire in self._tool_aliases.items()
         }
@@ -165,14 +156,6 @@ class OpenAICompatibleProvider(
                 f"provider {name!r} requires API key in environment variable {key_env}"
             )
 
-        if protocol == "deepseek_web" and api_key:
-            # The browser sends `Bearer <token>`, but people paste the whole
-            # header value into DEEPSEEK_WEB_TOKEN, which produced
-            # `Authorization: Bearer Bearer <token>` and a 401.
-            stripped = api_key.strip()
-            if stripped.lower().startswith("bearer "):
-                stripped = stripped[len("bearer ") :].strip()
-            api_key = stripped or None
         custom_headers = config.get("headers")
         custom_names = (
             {str(key).lower() for key in custom_headers}
@@ -285,11 +268,6 @@ class OpenAICompatibleProvider(
         """
         parsed = urlsplit(self.base_url)
         path = parsed.path.rstrip("/")
-        if self.protocol == "deepseek_web":
-            new_path = path if path.endswith(CHAT_PATH) else f"{path}{CHAT_PATH}"
-            return urlunsplit(
-                (parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment)
-            )
         if self.protocol == "anthropic_messages":
             if path.endswith("/messages"):
                 new_path = path
@@ -321,8 +299,7 @@ class OpenAICompatibleProvider(
         replayed after a provider switch. Each dialect wants a different block,
         so the conversion happens once, here, instead of in every payload
         a ``document`` with a ``file`` source, and Responses calls it an
-        ``input_file`` item. The ``deepseek_web`` protocol has no way to
-        reference a ``file_id``, so an attachment is dropped there.
+        ``input_file`` item.
         """
         # Most sessions never attach a document: return the list untouched so the
         # common turn does not pay for a copy it would discard.

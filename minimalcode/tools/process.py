@@ -79,7 +79,7 @@ class ProcessToolsMixin:
             )
         except (OverflowError, ValueError) as exc:
             raise ToolError("timeout must be a number") from exc
-        if math.isnan(requested_timeout):
+        if not math.isfinite(requested_timeout):
             raise ToolError("timeout must be a number")
         # The configured value is both the default and the hard ceiling.
         effective_timeout = max(1.0, min(requested_timeout, self.shell_timeout))
@@ -120,7 +120,7 @@ class ProcessToolsMixin:
             )
         except (OverflowError, ValueError) as exc:
             raise ToolError("timeout must be a number") from exc
-        if math.isnan(requested_timeout):
+        if not math.isfinite(requested_timeout):
             raise ToolError("timeout must be a number")
         limits = [requested_timeout, self.subagent_timeout]
         if self.sandbox.policy.enabled:

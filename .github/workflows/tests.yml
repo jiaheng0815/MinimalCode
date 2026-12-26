@@ -29,7 +29,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: python -m pip install -e ".[dev,deepseek-web]"
+      - run: python -m pip install -e ".[dev]"
       - run: python -m unittest discover -s tests -v
       - run: python benchmarks/coding_suite.py --validate-only
       - run: python -m compileall -q minimalcode tests main.py
@@ -53,10 +53,6 @@ jobs:
           required = {
               "minimalcode/defaults.json",
               "minimalcode/computer_use/windows_uia.ps1",
-              "minimalcode/provider/sha3_wasm_bg.wasm",
-              "minimalcode/webui/assets/index.html",
-              "minimalcode/webui/assets/app.css",
-              "minimalcode/webui/assets/app.js",
           }
           with zipfile.ZipFile(wheel) as archive:
               missing = required - set(archive.namelist())

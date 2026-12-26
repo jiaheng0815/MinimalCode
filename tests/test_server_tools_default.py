@@ -143,36 +143,40 @@ class AllowListTests(unittest.TestCase):
 
 
 class DefaultConfigTests(unittest.TestCase):
-    def test_deepseek_defaults_use_the_agent_search_path(self) -> None:
-        # DeepSeek documents the server-side tools for chatbot conversations.
-        # MinimalCode always supplies function tools, so its presets use the
-        # standalone Search/Fetch API and keep the conversation-only path off.
-        self.assertTrue(_DEEPSEEK["web_tools"]["enabled"])
+    def test_deepseek_defaults_use_the_top_level_web_provider(self) -> None:
+        # Web search lives outside the chat provider now. DeepSeek is the
+        # first auto candidate; a DeepSeek chat resolves to the built-in free
+        # server tools while another chat provider pays for the standalone API.
+        self.assertNotIn("web_tools", _DEEPSEEK)
+        root = DEFAULT_SETTINGS["web_tools"]
+        self.assertEqual(root["provider"], "auto")
+        self.assertTrue(root["providers"]["deepseek"]["enabled"])
         server = _DEEPSEEK["server_tools"]
-        self.assertFalse(server["enabled"])
+        self.assertTrue(server["enabled"])
         self.assertTrue(server["web_search"])
         self.assertTrue(server["read_url"])
 
         capability = features(_DEEPSEEK)
-        self.assertFalse(capability["web_search"])
-        self.assertFalse(capability["read_url"])
-        self.assertTrue(capability["search_api"])
-        self.assertTrue(capability["fetch_api"])
+        self.assertTrue(capability["web_search"])
+        self.assertTrue(capability["read_url"])
+        self.assertFalse(capability["search_api"])
+        self.assertFalse(capability["fetch_api"])
 
-    def test_standalone_web_tools_override_legacy_server_tools(self) -> None:
-        """An existing settings file with both paths must keep working.
-
-        Older releases wrote ``server_tools.enabled: true`` into the settings
-        file. Deep merging the new preset must not make that stale choice hide
-        the working client-side tools again.
-        """
+    def test_deepseek_server_tools_cover_the_free_web_path(self) -> None:
+        """Server-side tools are the free default even beside a legacy block."""
         config = _wire_config(web_tools=_web_block(enabled=True))
-        self.assertEqual(declarations(config), [])
-        self.assertEqual(build_server_tool_schemas(config), [])
+        self.assertEqual(
+            declarations(config),
+            [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}],
+        )
+        self.assertEqual(
+            build_server_tool_schemas(config),
+            [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}],
+        )
 
         capability = features(config)
-        self.assertFalse(capability["web_search"])
-        self.assertFalse(capability["read_url"])
+        self.assertTrue(capability["web_search"])
+        self.assertTrue(capability["read_url"])
         self.assertTrue(capability["search_api"])
         self.assertTrue(capability["fetch_api"])
 
@@ -214,12 +218,13 @@ class SchemaSelectionTests(unittest.TestCase):
         names = self._names(_wire_config())
         self.assertNotIn("web_search", names)
         self.assertNotIn("web_fetch", names)
-        self.assertIn("read", names)
-        self.assertIn("shell", names)
 
-    def test_the_agent_default_advertises_the_local_web_pair(self) -> None:
-        config = dict(_DEEPSEEK)
+    def test_the_top_level_deepseek_block_advertises_the_local_web_pair(self) -> None:
+        config = dict(DEFAULT_SETTINGS["web_tools"]["providers"]["deepseek"])
         config["api_key"] = "secret"
+        names = self._names(config)
+        self.assertIn("web_search", names)
+        self.assertIn("web_fetch", names)
         names = self._names(config)
         self.assertIn("web_search", names)
         self.assertIn("web_fetch", names)
@@ -329,27 +334,20 @@ class NoLocalRequestTests(unittest.TestCase):
 
 
 class MigrationNoticeTests(unittest.TestCase):
-    def test_a_server_only_agent_configuration_is_reported(self) -> None:
-        notice = migration_notice(
-            _wire_config(server_tools={"enabled": True}, web_tools={"enabled": False})
+    def test_old_and_new_web_paths_are_both_silent(self) -> None:
+        # Server-side tools are the free default now, and provider-scoped
+        # legacy blocks are translated at route time; nothing needs a notice.
+        self.assertIsNone(
+            migration_notice(
+                _wire_config(
+                    server_tools={"enabled": True}, web_tools={"enabled": False}
+                )
+            )
         )
-        self.assertIsNotNone(notice)
-        assert notice is not None
-        self.assertIn("chatbot", notice)
-        self.assertIn("web_tools", notice)
-        self.assertIn("server_tools.enabled=false", notice)
-
-    def test_the_new_default_is_silent(self) -> None:
         self.assertIsNone(migration_notice(_DEEPSEEK))
-
-    def test_a_local_and_server_mix_is_silent(self) -> None:
         self.assertIsNone(
             migration_notice(_wire_config(web_tools=_web_block(enabled=True)))
         )
-
-    def test_a_foreign_endpoint_is_silent(self) -> None:
-        # `web_tools` on a non-DeepSeek endpoint is that vendor's own client, so
-        # there is nothing to migrate.
         self.assertIsNone(
             migration_notice(
                 {
@@ -397,12 +395,13 @@ class ChatPayloadTests(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            [tool for tool in payloads[0]["tools"] if "function" not in tool], []
+            [tool for tool in payloads[0]["tools"] if "function" not in tool],
+            [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}],
         )
 
 
 class WarningTests(unittest.TestCase):
-    """The startup notice: loud for the old path, silent for the new one."""
+    """The old startup notice is obsolete and stays silent."""
 
     def _capture(self, config: dict[str, Any], *, quiet: bool = False) -> str:
         import io
@@ -413,14 +412,11 @@ class WarningTests(unittest.TestCase):
         _warn_web_routing(config, quiet=quiet, stream=stream)
         return stream.getvalue()
 
-    def test_a_server_only_agent_configuration_warns_once(self) -> None:
+    def test_legacy_and_default_configurations_stay_silent(self) -> None:
         text = self._capture(
             _wire_config(server_tools={"enabled": True}, web_tools={"enabled": False})
         )
-        self.assertIn("chatbot", text)
-        self.assertIn("web_tools", text)
-
-    def test_the_new_default_and_machine_output_stay_silent(self) -> None:
+        self.assertEqual(text, "")
         self.assertEqual(self._capture(_DEEPSEEK), "")
         old = _wire_config(server_tools={"enabled": True}, web_tools={"enabled": False})
         self.assertEqual(self._capture(old, quiet=True), "")

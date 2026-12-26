@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from collections.abc import Iterator, Mapping
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -340,12 +341,21 @@ def _native_model_requests(
     return requests
 
 
-def _read_bounded_json(response: httpx2.Response) -> Any:
+def _read_bounded_json(
+    response: httpx2.Response,
+    *,
+    deadline: float | None = None,
+) -> Any:
+    """Read one metadata response within both its byte and time budgets."""
     body = bytearray()
     for chunk in response.iter_bytes():
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         if len(body) + len(chunk) > _MAX_MODEL_LIST_BYTES:
             return None
         body.extend(chunk)
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     try:
         return json.loads(body)
     except (RecursionError, ValueError):
@@ -367,7 +377,7 @@ def fetch_model_context(
     chat turn. Failures intentionally return ``None``.
     """
     base_url = str(config.get("base_url") or "").strip()
-    if not base_url or config.get("protocol") == "deepseek_web" or timeout_seconds <= 0:
+    if not base_url or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         return None
     api_key = provider_api_key(dict(config))
     key_env = config.get("api_key_env")
@@ -415,15 +425,27 @@ def fetch_model_context(
         )
     except (httpx2.InvalidURL, OSError, TypeError, ValueError):
         return None
+    deadline = time.monotonic() + timeout_seconds
     try:
         for method, url, body in requests:
             response: httpx2.Response | None = None
             try:
-                request = client.build_request(method, url, json=body)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                request = client.build_request(
+                    method,
+                    url,
+                    json=body,
+                    timeout=httpx2.Timeout(
+                        remaining,
+                        connect=min(20.0, remaining),
+                    ),
+                )
                 response = client.send(request, stream=True)
                 if response.status_code != 200:
                     continue
-                payload = _read_bounded_json(response)
+                payload = _read_bounded_json(response, deadline=deadline)
                 window = context_window_from_payload(payload, model)
                 if window is not None:
                     return window

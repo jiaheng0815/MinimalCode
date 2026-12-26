@@ -119,7 +119,7 @@ _WEEKDAYS: dict[str, tuple[str, ...]] = {
 
 # Roles accepted by the Messages and Chat Completions APIs. The Responses API
 # rejects anything that is not a user/assistant/system/developer item.
-UNSUPPORTED_PROTOCOLS = frozenset({"openai_responses", "deepseek_web"})
+UNSUPPORTED_PROTOCOLS = frozenset({"openai_responses"})
 
 
 def weekday_name(language: str, day: int) -> str:

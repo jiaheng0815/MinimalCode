@@ -5,8 +5,6 @@ run on DeepSeek's own servers. They are documented for ``api.deepseek.com``
 only, so every other endpoint gets none of them:
 
 * another vendor speaking the same wire protocol has no such tools;
-* ``deepseek_web`` drives the consumer chat app, which has no API surface at
-  all for them;
 * a self-hosted gateway in front of DeepSeek may or may not forward them, and
   guessing wrong turns a working turn into a 400.
 
@@ -55,23 +53,12 @@ def api_host(config: dict[str, Any]) -> str | None:
 
 
 def is_deepseek_api(config: dict[str, Any]) -> bool:
-    """True when this provider is an endpoint the feature set is documented for.
-
-    ``deepseek_web`` is rejected even though its host is deepseek.com: it is the
-    consumer chat app behind a private protocol, not the documented API.
-    """
-    if str(config.get("protocol", "openai_chat")) == "deepseek_web":
-        return False
+    """True when this provider is an endpoint the feature set is documented for."""
     return api_host(config) in API_HOSTS
 
 
 def unavailable_reason(config: dict[str, Any]) -> str | None:
     """Explain why the feature set is off, or return None when it is usable."""
-    if str(config.get("protocol", "openai_chat")) == "deepseek_web":
-        return (
-            "the DeepSeek web-app protocol has no tools API; "
-            "use a DeepSeek API key instead"
-        )
     if is_deepseek_api(config):
         return None
     return _NOT_API
@@ -83,19 +70,15 @@ def _block(config: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 def server_tools(config: dict[str, Any]) -> tuple[str, ...]:
-    """Return the server-side tools this provider should declare.
+    """Return the server-side tools this DeepSeek provider declares.
 
-    The server tools are DeepSeek's conversation path. MinimalCode is an agent
-    and always sends client-side function tools, so an enabled standalone
-    Search/Fetch block takes precedence even when an older settings file still
-    has ``server_tools.enabled: true``. DeepSeek documents the standalone APIs
-    for agents; the server tools are intended for chatbot conversations.
-
-    With the standalone path off, a preset can opt in with
-    ``server_tools.enabled``; the two tools are then switched individually, and
-    the whole group still needs the DeepSeek API.
+    The bundled presets enable ``server_tools`` because a DeepSeek chat using
+    the DeepSeek web vendor takes the built-in free path. The top-level
+    ``web_tools`` route clears these declarations when another vendor is
+    selected. ``web_search`` and ``read_url`` can switch each tool off; the
+    whole group still needs the DeepSeek API host.
     """
-    if not is_deepseek_api(config) or web_tools_enabled(config):
+    if not is_deepseek_api(config):
         return ()
     block = _block(config, "server_tools")
     if block.get("enabled") is not True:
@@ -114,11 +97,6 @@ def _active_reason(config: dict[str, Any]) -> str:
     """Explain why the request-side features are off on the chat provider."""
     if is_deepseek_api(config):
         return ""
-    if str(config.get("protocol", "openai_chat")) == "deepseek_web":
-        return (
-            "the DeepSeek web-app protocol has no tools API; "
-            "use a DeepSeek API key instead"
-        )
     return _NOT_ACTIVE
 
 
@@ -146,8 +124,8 @@ def feature_source(
 
     The chat provider wins whenever it is the DeepSeek API. Otherwise any
     DeepSeek API provider in the settings file can supply the features that are
-    plain HTTP calls (OCR, speech, the standalone Search API), so a session
-    talking to another vendor keeps them. A block whose ``${VAR}`` is unset, or
+    plain HTTP calls (OCR and speech), so a session talking to another vendor
+    keeps them. A block whose ``${VAR}`` is unset, or
     that has no credential while requiring one, is skipped instead of failing
     startup: it could not run them anyway.
     """
@@ -190,23 +168,14 @@ def web_tools_enabled(config: dict[str, Any]) -> bool:
 
 
 def migration_notice(config: dict[str, Any]) -> str | None:
-    """Explain a conversation-only web path in the agent.
+    """Return a startup notice for an obsolete web path, if any.
 
-    DeepSeek documents ``deepseek_web_search`` and ``deepseek_read_url`` for
-    chatbot conversations. MinimalCode runs an agent tool loop, so a settings
-    file that turns off the standalone Search/Fetch API while enabling the
-    server tools is on the wrong path. Nothing is rewritten automatically.
+    The server-side DeepSeek tools are now the free default for a DeepSeek
+    chat, and the top-level ``web_tools`` block selects the paid standalone
+    path or another vendor. Older provider-scoped blocks are still accepted
+    silently, so there is nothing to migrate or warn about.
     """
-    if not is_deepseek_api(config) or web_tools_enabled(config):
-        return None
-    block = _block(config, "server_tools")
-    if block.get("enabled") is not True:
-        return None
-    return (
-        "[minimalcode] server_tools are DeepSeek's chatbot web path, but "
-        "MinimalCode needs the standalone agent web path. Add a complete "
-        "web_tools block with enabled=true and set server_tools.enabled=false."
-    )
+    return None
 
 
 def features(
@@ -215,15 +184,14 @@ def features(
     source: dict[str, Any] | None = None,
     source_name: str = "",
 ) -> dict[str, Any]:
-    """Describe every capability the page may offer, and why one is missing.
+    """Describe every configured DeepSeek capability, and why one is missing.
 
     Each flag answers "may this be used right now". ``config`` is the chat
     provider: server tools, documents, safety, and titles are declared on its
     request, so they also need it to be the DeepSeek API. ``source`` is the
-    provider that supplies the plain HTTP calls (OCR, speech, the standalone
-    Search API); it defaults to ``config``, which keeps a single-provider setup
-    exactly as it was. The reasons are shown in the settings panel instead of a
-    silent dead button.
+    provider that supplies the plain HTTP calls (OCR and speech); it defaults to
+    ``config``, which keeps a single-provider setup exactly as it was. The
+    reasons explain why a capability is unavailable.
     """
     source = config if source is None else source
     available = unavailable_reason(source) is None
@@ -241,8 +209,8 @@ def features(
 
     return {
         "available": available,
-        # The chat provider itself may not be the DeepSeek API: the page keeps
-        # the HTTP-call features and hides the ones that ride on the request.
+        # The chat provider itself may not be the DeepSeek API: the HTTP-call
+        # features stay available while the request-side ones turn off.
         "active": active,
         "provider": source_name,
         "reason": reason or "",

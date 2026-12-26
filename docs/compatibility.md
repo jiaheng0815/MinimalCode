@@ -1,23 +1,24 @@
 # Compatibility and migration
 
-Applies to MinimalCode 1.13.0.
+Applies to MinimalCode 1.13.0 plus the Unreleased changes below.
 
 The public API of a package is the set of names in its `__all__`. Everything
 else is internal and may move between releases.
 
 Since 1.7.0 no `__all__` name, CLI flag, configuration key, JSON output field,
-session format, or import path has been removed (1.0 – 1.6.0 kept the same
-promise; the per-version sections below record anything that moved), and the
+session format, or import path had been removed (1.0 – 1.6.0 kept the same
+promise; the per-version sections below record anything that moved) until the
+local web UI and the `deepseek_web` protocol were removed after 1.13.0:
+`--web`, `--web-host`, `--web-port`, the `minimalcode.webui` package, the
+`deepseek-web` preset, and the `deepseek_web` protocol value are gone. The
 0.6 → 0.7 migration still describes the current public surface
 (`minimalcode.httpclient`, `minimalcode.clipboard`, `minimalcode.mcp`,
-`minimalcode.media`, `minimalcode.webui`, and `minimalcode.computer_use` are
-new modules, not renamed ones). Existing names remain valid: new tools join
-`tools.allow` (and the read-only set only when safe), new settings blocks are
-optional, and a `settings.json` written for 1.6.0 keeps loading. Effective
-defaults that changed are listed below so an explicitly configured value can
-preserve the older behavior. The 1.8.0 web UI drives the same agent and the
-same JSONL files, so a conversation started in the browser is the file
-`--continue` resumes in the terminal.
+`minimalcode.media`, and `minimalcode.computer_use` are new modules, not renamed
+ones). Existing names remain valid: new tools join `tools.allow` (and the
+read-only set only when safe), new settings blocks are optional, and a
+`settings.json` written for 1.6.0 keeps loading. Effective defaults that changed
+are listed below so an explicitly configured value can preserve the older
+behavior.
 
 ## Version index
 
@@ -27,6 +28,7 @@ keys. Each version links to its own section.
 
 | Version | Kind | What it means when upgrading |
 |---|---|---|
+| [Unreleased](#unreleased-additions) | added, changed, removed | Top-level multi-vendor `web_tools`; `llama` / `basalt` presets; terminal history and completion; Computer Use `wait` and element scrolling; `--web` and `deepseek_web` removed. |
 | [1.13.0](#what-1130-changed) | added, changed | Execution-first prompt; faster persistent Computer Use worker; lightweight action refreshes; `move` and `screenshot` arguments. |
 | [1.12.0](#what-1120-added) | added | Windows Computer Use: the opt-in `computer` tool, `computer_use` package, screenshot vision recognition, UI Automation observation, and simulated input. |
 | [1.11.3](#what-1113-fixed) | fixed | Hardening only: malformed input, protocol replay, web-runtime switching, modified-Enter handling. |
@@ -42,12 +44,70 @@ keys. Each version links to its own section.
 | [1.6.0](#what-160-added) | added | `mcp.servers`. No `mcp` block, no child process. |
 | 1.0 – 1.5.4 | added, fixed | Additive or defect-fix releases; no configuration change is required. |
 
-Four keys changed their effective default without changing their name:
+The following keys changed their effective default without changing their name:
 `server_tools.enabled` and `web_tools.enabled` in 1.9.0 (flipped back in
-1.11.1), `providers.<name>.thinking` in 1.11.0, and
-`computer_use.settle_ms` in 1.13.0. A file that explicitly wrote the old value
+1.11.1), `providers.<name>.thinking` in 1.11.0, `computer_use.settle_ms` in
+1.13.0, and the top-level `thinking` in the Unreleased changes (`high` →
+`max`). The bundled presets also set `server_tools.enabled: true` again while
+`web_tools` moves to the top level. A file that explicitly wrote the old value
 keeps it: nothing is rewritten on the user's behalf, and no `init` or `config`
 command repairs a stale block.
+
+## Unreleased additions
+
+- `computer` adds the opt-in `wait` action (bounded `timeout_ms`) and accepts
+  `element_index` as an alternative to coordinates for `scroll`. Observation
+  results add coordinate-scale metadata. Existing action payloads and session
+  files continue to work unchanged.
+- The interactive terminal reads and writes `<home>/history.jsonl` (500 entries,
+  20,000 characters each, deduplicated). The file is optional convenience
+  state: a missing, corrupt, or unwritable history never blocks input, and
+  sessions remain authoritative.
+- Top-level `web_tools` configuration with `provider` / `providers` like the
+  chat `provider` / `providers` tables. DeepSeek, Tavily, Brave, Serper, Exa,
+  Bocha, Jina, SearXNG, and generic REST adapters are bundled;
+  `minimalcode.web.resolve_web_tools()`, `WebRoute`, and `create_web_client()`
+  expose the route to embedders. `auto` prefers DeepSeek when usable, then the
+  first other enabled vendor with a credential.
+- New keyless local presets: `llama` (llama.cpp `openai_responses`,
+  `context_window: 262144`, `thinking: xhigh`) and `basalt`
+  (`openai_responses`, `context_window: 524288`, `thinking: xhigh`, bundled
+  `vision` for `Qwen4-35B-A3B-Basalt`). The default `provider` / `model` remain
+  `deepseek` / `deepseek-flash`.
+- `minimalcode.provider.catalog.fetch_model_context()` exposes bounded model
+  metadata discovery to embedders: OpenAI-compatible `/models`, Ollama
+  `/api/show`, and LM Studio `/api/v0/models` share one deadline, an 8 MiB
+  response cap, no redirects or retries, and return `None` on failure.
+
+## Unreleased changes
+
+- A DeepSeek API chat provider whose selected web vendor is DeepSeek now uses
+  the built-in free `deepseek_web_search` / `deepseek_read_url` server tools.
+  `server_tools.enabled` is `true` in the bundled DeepSeek presets, and
+  `server_tools.web_search` / `read_url` can disable one. Another chat provider
+  using the DeepSeek vendor uses the local `web_search` / `web_fetch` client
+  against the paid standalone Search/Fetch API. Selecting another web vendor
+  (e.g. Tavily) clears the DeepSeek server-tool declarations for that session.
+- A legacy `providers.<name>.web_tools` block is still accepted and translated
+  through the same router. New configuration should use top-level `web_tools`;
+  `minimalcode init` and `config show` never write provider-scoped blocks.
+- The top-level `thinking` default is now `max` (it was `high` in 1.13.0). The
+  CLI resolves context windows from known model families and preset fallbacks;
+  `fetch_model_context()` remains available to embedders but is not called
+  during startup.
+
+## Unreleased removals
+
+- The local web UI is removed: the `--web`, `--web-host`, and `--web-port` flags,
+  the `minimalcode.webui` package (`serve`, `create_server`, `WebRuntime`,
+  `WebAgent`), its `webui/assets/*` package data, and the `<home>/webui/` folders
+  and thinking state. The terminal is the only front end. Session JSONL files
+  are unchanged, so existing sessions still resume with `--continue`.
+- The `deepseek_web` chat-app protocol is removed: the `deepseek-web` preset,
+  the `DEEPSEEK_WEB_TOKEN` / cookie settings, `protocol: "deepseek_web"`, the
+  bundled proof-of-work wasm, and the optional `minimalcode[deepseek-web]`
+  dependency are gone. A settings file naming that protocol or preset is
+  rejected; use the documented DeepSeek API presets instead.
 
 ## What 1.13.0 changed
 

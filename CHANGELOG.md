@@ -2,24 +2,41 @@
 
 ## Unreleased
 
+### 移除
+
+- 移除本地网页界面：`--web`、`--web-host`、`--web-port` 与 `minimalcode/webui/` 包（含 `webui/assets/*` 与 `tests/test_webui.py`）。终端行为不受影响。
+- 移除 `deepseek_web` 协议：删除 `deepseek-web` 预设、`provider/deepseek_web.py`、随包的 proof-of-work wasm、可选依赖 `minimalcode[deepseek-web]` 与相关测试；支持的协议只剩 `openai_chat`、`openai_responses`、`anthropic_messages`。
+
 ### 新增
 
-- 模型 ID 可自动映射到对应供应商：`--model`、`config set-model`、交互式 `/model <模型>` 和网页设置使用同一套规则；未知网关模型仍保留在当前供应商。
-- 上下文窗口会按模型自动解析，并在模型变化时重新计算。网页与内置目录之外，还会读取 OpenAI 兼容 `/models`、Ollama `/api/show` 和 LM Studio `/api/v0/models` 的元数据。
-- 网页新增「自动识别（按模型）」和模型信息提示；`/api/model-info` 只做解析，不变更配置。
-- 新增 `llama` 本地预设，使用 llama.cpp 的 `/v1/responses`。
+- 联网工具改为顶层 `web_tools` 配置，像模型选择一样用 `provider` / `providers` 管理厂商；新增 DeepSeek、Tavily、Brave、Serper、Exa、Bocha、Jina、SearXNG 适配器与 `generic` REST 契约，`auto` 优先选择可用的 DeepSeek 再回退到其它配置了 Key 的厂商。
+- DeepSeek 聊天接入点 + DeepSeek 搜索自动使用服务端免费 `deepseek_web_search` / `deepseek_read_url`；其它聊天接入点使用 DeepSeek 搜索改走按成功请求计费的独立 Search/Fetch API，选择其它厂商则走对应适配器。
+- 模型 ID 可自动映射到对应供应商：`--model`、`config set-model` 和交互式 `/model <模型>` 使用同一套规则；未知网关模型仍保留在当前供应商。
+- 上下文窗口会按模型自动解析，并在模型变化时重新计算。
+- 新增 `llama` 与 `basalt` 本地预设：`llama` 使用 llama.cpp 的 `/v1/responses`（窗口 262144），`basalt` 使用 Responses（窗口 524288）并自带 `vision`（`Qwen4-35B-A3B-Basalt`）；两者都是 `thinking: xhigh` 的免密钥接入点。
+- 终端交互编辑器新增最多 500 条（每条 20000 字符）的持久多行历史 `<home>/history.jsonl`、`Tab` / `Shift+Tab` 斜杠命令补全与循环、逻辑行上下移动，以及 `Delete`、`Ctrl+Left/Right`、`Ctrl+A/E/B/F`、`Ctrl+U/K/W`、`Ctrl+L` 等常用编辑键。
+- Computer Use 新增 `wait` 无障碍轮询动作和按 `element_index` 滚动；观察结果暴露原窗口尺寸与缩放比例，视觉识别统一换算回原窗口坐标，修复宽窗口截图缩小后的点击偏移。
+
+### 变更
+
+- `web_tools` 不再挂在内置供应商预设里；旧的 `providers.<name>.web_tools` 块仍会被路由层兼容读取，但 `init` / `config show` 只写顶层配置。
+- `deepseek` 与 `deepseek-anthropic` 预设的 `server_tools.enabled` 默认改为 `true`（`web_search` / `read_url` 单独可关），旧的「服务端工具是错误路径」启动提示已静默。
+- 顶层 `thinking` 默认值由 `high` 改为 `max`；`ninfer` / `llama` / `basalt` 预设仍以 `thinking: xhigh` 覆盖，显式 `--thinking` 和交互式 `/effort` 继续优先。
 
 ### 修复
 
 - Responses 输入中的 system/user/assistant 消息现在都显式携带 `type: "message"`，修复 llama.cpp 多轮对话返回 `Cannot determine type of 'item'` 的 400 错误。
+- 联网适配器统一补全分页/结果/页面内容的类型检查、超长截断、URL 去重与计分排序；没有 Fetch API 的 Brave / Bocha / SearXNG 提供有界直连抓取回退。
+- `fetch_model_context()` 的远端模型元数据查询在整个请求链路上共用一个截止时间，并拒绝非有限超时；慢端点不再拖延模型切换或测试。
 
 ### 配置
 
 - 新增可选的 `context_window` / `context_window_auto` 标记；显式窗口优先，自动值可在后续换模型时更新。`config add-provider` 和 `config set-model` 新增 `--context-window`。
+- `config add-provider --context-window N` 可以不带 `--model` 单独固定窗口；只有同时给出 `--model` 时才写入 `context_window_model`。
 
 ### 测试
 
-- 新增模型家族推断、上下文目录、远端元数据解析、自动供应商持久化、网页接口和命令行回归测试。
+- 新增模型家族推断、上下文目录、远端元数据解析、自动供应商持久化、顶层 `web_tools` 路由与付费/免费分流、Tavily/Brave/Serper/Exa/SearXNG/Bocha 适配器、终端输入历史/补全与编辑键、Computer Use 等待/元素滚动/缩放坐标及命令行回归测试。
 
 ## 1.13.0 - 2026-12-03
 

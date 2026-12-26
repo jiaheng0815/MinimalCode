@@ -1,6 +1,6 @@
 # Configuration reference
 
-Applies to MinimalCode 1.13.0.
+Applies to MinimalCode 1.13.0 plus the Unreleased changes below.
 
 The default configuration root is `~/.MinimalCode`. Override it with `MINIMALCODE_HOME` or `--home`.
 
@@ -9,7 +9,7 @@ Built-in defaults are data, not Python literals: they live in
 
 ## Contents
 
-- [Top-level settings](#top-level-settings) · [Session](#session) · [Shell](#shell) · [Tools](#tools) · [Computer Use](#computer-use) · [Sandbox](#sandbox) · [Subagents](#subagents) · [Context](#context) · [Output](#output) · [Reminder](#reminder)
+- [Top-level settings](#top-level-settings) · [Session](#session) · [Shell](#shell) · [Tools](#tools) · [Computer Use](#computer-use) · [Sandbox](#sandbox) · [Subagents](#subagents) · [Context](#context) · [Output](#output) · [Interactive input](#interactive-input) · [Reminder](#reminder)
 - [Provider fields](#provider-fields) — [Custom endpoints](#custom-endpoints) · [Which provider supplies the DeepSeek feature set](#which-provider-supplies-the-deepseek-feature-set)
 - [Built-in provider presets](#built-in-provider-presets) · [Claude Code environment](#claude-code-environment)
 - [Web tools](#web-tools) · [Vision](#vision) · [Media tools](#media-tools)
@@ -26,7 +26,7 @@ way to see what a given installation actually resolved.
 |---|---|---:|---|
 | `provider` | string | `"deepseek"` | Default provider name |
 | `model` | string | `"deepseek-flash"` | Default model ID |
-| `thinking` | string | `"high"` | Reasoning effort: `none` (disabled), `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, or `max`; other values are rejected at startup |
+| `thinking` | string | `"max"` | Reasoning effort: `none` (disabled), `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, or `max`; other values are rejected at startup |
 | `max_turns` | integer | `1000` | Maximum model/tool rounds per user task |
 
 ## Session
@@ -86,10 +86,10 @@ is built, and an unknown name is a configuration error rather than a silent
 no-op: intersecting with a typo would otherwise leave the agent with no usable
 tools. `--read-only` intersects the same set with the read-only tools (`read`,
 `read_range`, `grep`, `find`, `read_image`, `web_search`, `web_fetch`, `ocr`,
-`transcribe`), so the flag and the
-file compose in one direction only. Disabled tools are dropped from the request's
-`tools` array and refused by `dispatch`, which also covers a replayed session or
-a provider that ignores the schema list.
+`transcribe`) plus MCP tools marked read-only by their server, so the flag and
+the file compose in one direction only. Disabled tools are dropped from the
+request's `tools` array and refused by `dispatch`, which also covers a replayed
+session or a provider that ignores the schema list.
 
 The `shell` tool runs through `SandboxRunner`. With the execution layer disabled
 (the default) commands run with the current user's permissions; enabling the
@@ -105,8 +105,9 @@ re-checked against the sandbox policy, so a sensitive file cannot appear in
 search output even when the exclusion globs do not cover its spelling, and both
 engines pass `--no-config` to `ripgrep` so `RIPGREP_CONFIG_PATH` cannot widen
 the file set. An explicit `path` pointing at an ignored directory is still
-searched. Neither path parses `.gitignore`; install `ripgrep` if ignore-file
-(2000 for `grep`, 5000 for `find`) is clamped to that cap. Both engines skip
+searched. Neither path parses `.gitignore`; installing `ripgrep` changes speed,
+not ignore-file semantics. The result count is clamped to 2000 for `grep` and
+5000 for `find`, even when `tools.max_results` is higher. Both engines skip
 files larger than `tools.max_file_bytes` while walking a directory, so the cap
 is applied to the `ripgrep` walk as well; a `path` that names such a file
 directly raises `file is too large for grep` instead of returning no matches.
@@ -175,10 +176,20 @@ when a new image description is worth the extra latency and cost. An
 observation expires after `observation_ttl_seconds`, and reusing a stale token
 or element index is rejected.
 
+Use `wait` when an action starts asynchronous work. It accepts optional `text`
+and a bounded `timeout_ms` (default 5000, maximum 30000), polls the accessibility
+tree without screenshots or vision calls, and returns one fresh observation.
+The result includes `matched` and `waited_ms`; a timeout returns
+`matched: false` with a usable new token instead of failing the tool call.
+
 Coordinates are window-relative. Element actions prefer UI Automation patterns
-and fall back to the element bounds only when no action pattern exists. Typing
-requires a focused editable control and rejects control characters; use
-`Return`, `Tab`, or key chords for those inputs.
+and fall back to the element bounds only when no action pattern exists. `scroll`
+accepts either `x`/`y` or an observed `element_index`. Typing requires a focused
+editable control and rejects control characters; use `Return`, `Tab`, or key
+chords for those inputs. When a screenshot is wider than
+`max_screenshot_width`, observation metadata exposes the target window size and
+`scale_x` / `scale_y`; the vision prompt asks for coordinates in original
+window pixels so a downscaled image cannot shift a subsequent click.
 
 The native backend uses single-batch virtual-desktop `SendInput`, GDI
 screenshots, and a persistent Windows PowerShell UI Automation worker that
@@ -406,6 +417,44 @@ Instruction files are re-read at the start of every run: global `AGENTS.md`, the
 Highlighting only applies when stdout is a terminal. `--json`, redirected
 output, `NO_COLOR`, and `--no-highlight` all keep the raw Markdown.
 
+## Interactive input
+
+The interactive editor is used only when stdin and stdout are terminals;
+`-p`, `--json`, and piped input keep the physical-line reader. Its state lives
+outside the session transcript:
+
+| Path | Meaning |
+|---|---|
+| `<home>/history.jsonl` | Submitted prompts, one JSON string per line; at most 500 entries of 20,000 characters each |
+| `<home>/sessions/` | Authoritative session transcripts (history is convenience state only) |
+
+Re-submitting an entry moves it to the end instead of storing a duplicate, and
+the file is rewritten through a temporary file with `0600` permissions when the
+platform allows it. A missing, corrupt, or unwritable history starts empty or is
+silently ignored: it never blocks input or changes a session. Delete the file
+after exiting if the prompts themselves should not remain on disk.
+
+Key bindings in the interactive editor:
+
+- `Enter` submits, except while a modified Enter (`Ctrl+Enter`, `Cmd+Enter`,
+  `Alt+Enter`) or a quoted newline arrives. A trailing `\` continues the prompt
+  on the next line (`... `); `\\` is a literal backslash.
+- `Tab` / `Shift+Tab` complete and cycle slash commands. The first `Tab`
+  extends to the shared prefix when several commands match; later presses
+  cycle. A completion hint is shown while typing a `/` command.
+- `Up` / `Down` move between logical lines first, then walk the bounded history;
+  the draft being edited is restored when returning past the newest entry.
+- `Left` / `Right` move by character; `Ctrl+Left` / `Ctrl+Right` (and `Alt+B` /
+  `Alt+F`) move by word; `Home` / `End` (`Ctrl+A` / `Ctrl+E`) reach the logical
+  line ends; `Ctrl+B` / `Ctrl+F` move one character.
+- `Backspace` joins hard-wrapped rows and deletes across visual rows; `Delete`
+  removes the character under the cursor; `Ctrl+W` deletes the previous word;
+  `Ctrl+U` deletes to the start of the logical line; `Ctrl+K` deletes to its
+  end; `Ctrl+L` redraws the input row.
+- Bracketed paste stays one message even when it contains newlines or starts
+  with `/`; a short queue probe also joins terminals that paste without markers.
+  `CRLF` is consumed as one newline.
+
 ## Reminder
 
 DeepSeek's own clients tell the model the current date, the user's location, the
@@ -424,7 +473,7 @@ The weekday is written in `language` (`中文` → `星期一`); a language with
 weekday table falls back to English rather than sending a half-translated word.
 The role is DeepSeek-specific, so a provider preset also has to opt in with
 `"latest_reminder": true`; the built-in `deepseek-anthropic` preset does, the
-`deepseek` (Responses) and `deepseek-web` presets cannot.
+`deepseek` (Responses) preset cannot.
 
 Reasoning deltas reported by the provider (`reasoning_content`, `reasoning`, a
 Responses reasoning summary, or Anthropic thinking) are printed in the `h6`
@@ -441,12 +490,12 @@ neither: the next user turn does not need them, and some servers reject a stale
 
 | Key | Required | Meaning |
 |---|---|---|
-| `protocol` | no | `"openai_chat"` (the default when the key is absent), `"openai_responses"`, `"anthropic_messages"`, or `"deepseek_web"` |
+| `protocol` | no | `"openai_chat"` (the default when the key is absent), `"openai_responses"`, or `"anthropic_messages"` |
 | `base_url` | yes | Base URL up to `/v1`, or the complete protocol endpoint |
 | `model` | no | Provider-specific default model; overrides the top-level model for this provider |
 | `api_key_env` | no | Environment variable containing the API key |
 | `api_key` | no | Inline API key; prefer an environment variable |
-| `require_api_key` | no | Defaults to true when `api_key_env` is set; a loopback endpoint added from the page is written with `false` when no key is given |
+| `require_api_key` | no | Defaults to true when `api_key_env` is set; set `false` explicitly for a keyless endpoint |
 | `thinking` | no | Default reasoning effort for this provider (`EFFORT_LEVELS`); `--thinking` and `/effort` still win |
 | `context_window` | no | Token window sent to compaction. A user value wins; otherwise a known model window is selected automatically |
 | `context_window_auto` | no | Marks a generated `context_window` so a later model change can recompute it; `false` marks a pinned value |
@@ -466,32 +515,28 @@ an early stop instead of being shown as a normal answer.
 
 `server_tools` declares the tools DeepSeek executes on its own servers:
 `deepseek_web_search` (web search, and deep search while thinking) and
-`deepseek_read_url` (read the links in the last user message). DeepSeek documents
-these as Chatbot conversation tools; MinimalCode is an agent and sends
-client-side function tools, so the bundled presets leave
-`server_tools.enabled` at `false` and use the standalone Search/Fetch API
-instead. An explicit server-only configuration remains supported, but it is not
-the default Agent path. Only `read_link` blocks are replayed in later turns,
-because the page body comes back encrypted in `signature`; search results and
-opened pages are dropped by the service itself. The declarations never appear
-for a plain completion, so summaries and compaction never search. Server tools,
+`deepseek_read_url` (read the links in the last user message). When the active
+chat provider is the DeepSeek API and the top-level `web_tools` selects the
+DeepSeek vendor, `resolve_web_tools()` enables these built-in free tools
+automatically; `server_tools.web_search` and `server_tools.read_url` can turn
+one of them off. Only `read_link` blocks are replayed in later turns, because
+the page body comes back encrypted in `signature`; search results and opened
+pages are dropped by the service itself. The declarations never appear for a
+plain completion, so summaries and compaction never search. Server tools,
 document parsing, the safety review, and session titles are declared on the chat
 request, so they require the **chat** provider's `base_url` to be
-`api.deepseek.com`; any other endpoint, including the `deepseek_web` chat-app
-protocol, refuses the switch with a reason.
+`api.deepseek.com`; any other endpoint refuses the switch with a reason.
 
 ### Custom endpoints
 
-`minimalcode config add-provider <name> --base-url URL` (and the page's
-"自定义 API…" entry) append one `providers.<name>` block. The name must match
+`minimalcode config add-provider <name> --base-url URL` appends one
+`providers.<name>` block. The name must match
 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` and must not exist yet: the command never
 overwrites a bundled preset. `--protocol` defaults to `openai_chat`, `--model`
 also becomes the default model, and the credential comes from `--api-key-env`
 or `--api-key`. `--context-window N` pins a window; otherwise a recognized
-model family supplies one automatically. The page requires a key for a
-non-loopback endpoint and writes
-`require_api_key: false` when a loopback one is saved without one. Editing
-`providers.<name>` by hand stays supported; nothing else in the file changes.
+model family supplies one automatically. Editing `providers.<name>` by hand
+stays supported; nothing else in the file changes.
 
 ### Model recognition and context discovery
 
@@ -505,52 +550,38 @@ selection always wins.
 
 Context windows are resolved in this order: a client-side suffix such as
 `[1m]`, an explicitly pinned `context_window`, known model-family metadata,
-remote model metadata, then the provider preset's fallback. The web page calls
-`/api/model-info` while the model field changes. It reads standard
-OpenAI-compatible `/models` responses (`context_length`,
-`max_context_length`, `max_model_len`, llama.cpp's `meta.n_ctx`, and related
-fields), plus Ollama's
-`/api/show` and LM Studio's `/api/v0/models` when those local services are in
-use. Discovery has a short timeout, a bounded response body, refuses redirects,
-and silently falls back when the endpoint exposes no metadata. Loopback
-providers query their metadata before applying a model-family estimate, because
-a local server may serve a smaller window than the model's training context.
+then the provider preset's fallback. `context_window_auto: true` lets a later
+model change replace a generated value; `context_window_model` prevents a
+factory rebuild from replacing an already discovered value for the same model.
+An explicit `context_window` without the auto marker stays pinned. A loopback
+provider keeps its preset window instead of applying a model-family estimate,
+because a local server may run a model with a smaller window than its training
+context; an embedder can replace it with `fetch_model_context()` below.
 
-The page's `自动识别（按模型）` option uses the same path before saving. The
-selected provider, model, and generated window are written to the matching
-`providers.<name>` block. `context_window_auto: true` lets a later model change
-replace that generated value; `context_window_model` prevents a factory rebuild
-from replacing an already discovered value for the same model. An explicit
-`context_window` without the auto marker stays pinned.
+`minimalcode.provider.catalog.fetch_model_context()` remains available to
+embedders and tests: it reads standard OpenAI-compatible `/models` payloads
+(`context_length`, `max_context_length`, `max_model_len`, llama.cpp's
+`meta.n_ctx`, and related fields), plus Ollama `/api/show` and LM Studio's
+`/api/v0/models` when those local services are in use. Discovery has one
+deadline across all probes, an 8 MiB response cap, refuses redirects and
+retries, and returns `None` on any failure or a non-finite timeout. The CLI
+resolves context windows locally from the model family and the preset; startup
+does not call this endpoint.
 
 ### Which provider supplies the DeepSeek feature set
 
-A session has one chat provider, but OCR, speech, and the standalone
-Search/Fetch API are plain HTTP calls, so they can run on another configured
-block. `deepseek.feature_source(settings, active)` looks for the first usable
+A session has one chat provider, but OCR and speech are plain HTTP calls, so
+they can run on another configured DeepSeek block.
+`deepseek.feature_source(settings, active)` looks for the first usable
 `api.deepseek.com` provider: the active one when it is already DeepSeek, then the
 `deepseek` and `deepseek-anthropic` presets, then the remaining names
 alphabetically. A block whose `${VAR}` is unset, or that requires a key it does
 not have, is skipped rather than failing startup (or advertising a tool that can
 only 401). `deepseek.features()` reports `available` (a source exists), `active`
 (the chat provider is the source), `provider` (its name), and `active_reason`
-(why a request-side switch is hidden). The CLI and the web runtime resolve this
-the same way, so switching to another vendor keeps the media tools instead of
-dropping them.
-
-`web_tools` is the Agent web path and the default for both bundled DeepSeek
-presets. The complete enabled block makes this process call
-`POST /v1/tools/search` and `POST /v1/tools/fetch` itself. The API bills each
-successful request; check DeepSeek's current pricing page before enabling it
-for a high-volume workflow. When `web_tools.enabled` is true it takes precedence
-over `server_tools`, including an older settings file that still says
-`server_tools.enabled: true`; nothing is rewritten. With the standalone block
-off, the local `web_search` / `web_fetch` tools are hidden and a server-only
-DeepSeek Agent configuration prints one actionable startup notice. The block
-does not have to belong to the chat provider: `feature_source()` picks a
-configured DeepSeek block, so an OpenRouter session can use DeepSeek's Search
-API with DeepSeek's key. A block with `enabled: false` issues no request and
-costs nothing.
+(why a request-side switch is hidden). The CLI resolves media tools from that
+source, so switching to another vendor keeps them. Web search/fetch is resolved
+separately by the top-level `web_tools` section described below.
 `prompt_cache: true` on an `anthropic_messages` provider marks one cache
 breakpoint on the last tool definition, which covers the system prompt and the
 tool list together; without tools the system block is marked instead. One
@@ -574,10 +605,11 @@ stay silent.
 Proxies: environment and system proxy settings apply to remote `base_url`
 values. A loopback `base_url` (`127.0.0.1`, `::1`, `localhost`) ignores them
 unconditionally, because routing a local provider through a proxy always fails —
-a stopped Clash/corporate proxy answers 502 and a running one has no route back
-to the caller's loopback interface. Set `trust_env` explicitly (per provider,
-`web_tools`, or `vision`) when a target needs the opposite behaviour. The web
-and vision clients share the same rules and the same retry budget.
+a stopped Clash or corporate proxy answers 502 and a running one has no route
+back to the caller's loopback interface. Set `trust_env` explicitly (per provider,
+a `web_tools.providers.<name>` block, or `vision`) when a target needs the
+opposite behaviour. The web and vision clients share the same rules and the
+same retry budget.
 
 For `openai_responses`, `include_usage` is not needed because usage is returned in the terminal response event. `send_reasoning_effort` sends `{"reasoning":{"effort": ...}}` (`none` disables thinking); reserved request fields are `model`, `input`, `stream`, `tools`, and `tool_choice`. For `openai_chat`, it sends `reasoning_effort`; `none` instead sends `{"thinking":{"type":"disabled"}}`.
 
@@ -627,7 +659,6 @@ provider's `vision` endpoint.
 |---|---|---|
 | `deepseek` | `DEEPSEEK_API_KEY` | `openai_responses` |
 | `deepseek-anthropic` | `DEEPSEEK_API_KEY` | `anthropic_messages` |
-| `deepseek-web` | `DEEPSEEK_WEB_TOKEN` | `deepseek_web` |
 | `openai` | `OPENAI_API_KEY` | `openai_responses` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `anthropic_messages` |
 | `google` | `GEMINI_API_KEY` | `openai_chat` |
@@ -664,62 +695,44 @@ provider's `vision` endpoint.
 | `vllm` | none (`require_api_key: false`) | `openai_chat` |
 | `ninfer` | none (`require_api_key: false`) | `openai_chat` |
 | `llama` | none (`require_api_key: false`) | `openai_responses` |
+| `basalt` | none (`require_api_key: false`) | `openai_responses` |
 
-Presets pin the endpoint and the credential variable only. `context_window` is a conservative `32768` for `ollama`, `lmstudio`, and `vllm`, `262144` for `ninfer` and `llama`, and the vendor's headline window for the rest. `llama` is llama.cpp's keyless Responses endpoint; every normal message item carries an explicit `type: "message"` so its strict parser accepts multi-turn history. When a selected model belongs to a recognized family, its model-level window replaces the preset fallback unless the user pinned `context_window`; an explicit `context_window_auto: false` records that choice. Regional or plan-specific endpoints (MiniMax's `https://api.minimax.cn/v1`, StepFun's `https://api.stepfun.ai/v1`, Volcengine's `step_plan` endpoint) are a `base_url` override away. Cohere's compatibility API rejects `stream_options`, so its preset sets `include_usage: false`. Providers that need a signature or a query string per request (Azure OpenAI's `api-version`, Bedrock, Vertex) are not presets: configure them manually with `headers` and a full endpoint `base_url`.
+The bundled table contains 39 presets: 33 hosted services and six keyless local
+ones (`ollama`, `lmstudio`, `vllm`, `ninfer`, `llama`, `basalt`). Presets pin
+the endpoint and the credential variable only. `context_window` is a
+conservative `32768` for `ollama`, `lmstudio`, and `vllm`, `262144` for
+`ninfer` and `llama`, `524288` for `basalt`, and the vendor's headline window
+for the rest. `llama` is llama.cpp's keyless Responses endpoint and `basalt`
+is a keyless Responses endpoint with a bundled `vision` block for
+`Qwen4-35B-A3B-Basalt`; every normal message item carries an explicit
+`type: "message"` so llama.cpp's strict parser accepts multi-turn history. When
+a selected model belongs to a recognized family, its model-level window replaces
+the preset fallback unless the user pinned `context_window`; an explicit
+`context_window_auto: false` records that choice. Regional or plan-specific
+endpoints (MiniMax's `https://api.minimax.cn/v1`, StepFun's
+`https://api.stepfun.ai/v1`, Volcengine's `step_plan` endpoint) are a
+`base_url` override away. Cohere's compatibility API rejects `stream_options`,
+so its preset sets `include_usage: false`. Providers that need a signature or a
+query string per request (Azure OpenAI's `api-version`, Bedrock, Vertex) are not
+presets: configure them manually with `headers` and a full endpoint `base_url`.
 
-A preset may also pin the reasoning effort with `thinking`. `ninfer` ships `thinking: xhigh`, so a session that selects it starts at that level without touching the global setting. The precedence is `--thinking` / `/effort` → `providers.<name>.thinking` → the top-level `thinking`, so an explicit flag or the interactive command always wins, and every provider without the key keeps the global value. A value outside `EFFORT_LEVELS` is rejected when the provider is resolved, with the file name and key in the message.
+A preset may also pin the reasoning effort with `thinking`. `ninfer`, `llama`,
+and `basalt` ship `thinking: xhigh`, so a session that selects one of them starts
+at that level without touching the global setting. The precedence is
+`--thinking` / `/effort` → `providers.<name>.thinking` → the top-level
+`thinking`, so an explicit flag or the interactive command always wins, and
+every provider without the key keeps the global value. A value outside
+`EFFORT_LEVELS` is rejected when the provider is resolved, with the file name
+and key in the message.
 
-`/model provider/model` switches the provider and model for the current session only; it does not rewrite `settings.json`. `/model <model>` may omit the provider when the model family is recognizable. The switch rebuilds the web and vision clients, so a provider without those blocks stops advertising the corresponding tools, and it rebuilds the tool runtime so subagents inherit the new provider and model. Media tools follow the DeepSeek feature source instead: a provider without a `media` block keeps them while another DeepSeek block is configured. Use `/model` without arguments to list the active model and only the providers whose credentials are available: an inline `api_key`, an auth header, a set `api_key_env`, or `require_api_key: false`. Providers with a missing key are omitted instead of listed as unavailable.
+`/model provider/model` switches the provider and model for the current session only; it does not rewrite `settings.json`. `/model <model>` may omit the provider when the model family is recognizable. The switch rebuilds the web route and vision client, so the web tools change between DeepSeek free server tools and local vendor adapters according to the new chat provider, and a provider without a `vision` block stops advertising `read_image`; it also rebuilds the tool runtime so subagents inherit the new provider and model. Media tools follow the DeepSeek feature source instead: a provider without a `media` block keeps them while another DeepSeek block is configured. Use `/model` without arguments to list the active model and only the providers whose credentials are available: an inline `api_key`, an auth header, a set `api_key_env`, or `require_api_key: false`. Providers with a missing key are omitted instead of listed as unavailable.
 
-The settings panel of the web UI (`minimalcode --web`) writes the same keys as
-`config set-provider` / `config set-model`, plus provider-scoped overrides:
+Provider-scoped overrides live in the same `providers.<name>` block:
 `providers.<name>.model` (pins the model for that vendor),
 `providers.<name>.protocol` (changes the API format without touching `base_url`,
-for a gateway that serves more than one wire format), and `providers.<name>.base_url`
-(when the custom-API form defines or edits an endpoint). The model field shows
-the inferred provider and context window; choosing "自动识别（按模型）" selects
-the matching built-in provider before saving. Choosing "自定义 API…"
-writes a whole new `providers.<name>` block with `protocol`, `base_url`, and
-optionally `model`, `api_key`, and `require_api_key`. An API key typed in the page
-is stored as `providers.<name>.api_key`; the page only ever reports whether a key
-is configured, never the key itself.
-
-`deepseek_web` drives the consumer web endpoint rather than an API: the same
-requests the browser makes, on the free account's quota. It needs the account's
-web token, plus the optional wasm runtime:
-
-```powershell
-python -m pip install "minimalcode[deepseek-web]"   # wasmtime, for the proof of work
-$env:DEEPSEEK_WEB_TOKEN = "<userToken from localStorage, with or without 'Bearer '>"
-minimalcode --provider deepseek-web "运行测试并总结"
-```
-
-The token is the `userToken` a logged-in tab keeps in local storage (DevTools →
-Application → Local Storage → `chat.deepseek.com`), not the session cookie: the
-endpoint authenticates with `Authorization: Bearer <userToken>`. A cookie is only
-useful behind a WAF that inspects it, and is optional.
-
-| Key | Meaning |
-|---|---|
-| `tool_mode` | `"text"` (default) renders tool schemas into the prompt and parses calls back out; `"none"` disables both |
-| `cookie_env` | Environment variable holding an optional Cookie header, default `DEEPSEEK_WEB_COOKIE` |
-| `cookie` | Inline cookie value, for a settings file that should be self-contained |
-| `model_type` | Web UI mode to request, default `"default"`; `-m` / `/model provider/<mode>` overrides it |
-| `web_search` | Ask the web app to search before answering, default `false`; the search happens on DeepSeek's side, not through `web_tools` |
-| `pow_wasm_path` | Override the bundled proof-of-work wasm binary (`sha3_wasm_bg.wasm`) with a local file |
-| `tool_parse_retries` | How often a turn is re-asked when the text tool block cannot be parsed, default `1`; `0` ends the turn with the parse error |
-
-Every completion is gated by an `x-ds-pow-response` proof-of-work ticket, solved
-locally by running DeepSeek's own wasm through wasmtime; the binary ships in the
-wheel and is cached under `~/.minimalcode/cache` when it has to be fetched, and a
-fetched copy must match the bundled SHA-256. The ticket is built from the
-`create_pow_challenge` answer, with the prefix
-`<salt>_<expire_at>_` and the module's status flag read as "non-zero means
-solved". The endpoint has no function calling, so tools travel as text and both
-the requested JSON block and DeepSeek's native DSML markup are parsed. Each turn
-creates a fresh chat session — the id lives at `biz_data.id` — and flattens the
-whole history into one prompt, so the client stays stateless and cannot
-desynchronise from the server.
+for a gateway that serves more than one wire format), and
+`providers.<name>.base_url` (overrides the endpoint). `minimalcode config show`
+reports only whether a key is configured and never prints the key itself.
 
 ## Claude Code environment
 
@@ -744,50 +757,99 @@ A Claude Code model suffix such as `[1m]` or `[200k]` selects the context window
 and is stripped before the request (`deepseek-flash[1m]` becomes
 `deepseek-flash` with a 1000000-token window). Without a suffix the Anthropic
 standard of 200000 applies. The flag rejects `--provider`, and it does not read
-the file's `web_tools` / `vision` blocks, so `web_search`, `web_fetch`, and
-`read_image` are unavailable for that run; use `--provider deepseek-anthropic`
-when those tools are needed.
+the file's `vision` block, so `read_image` is unavailable for that run; the
+top-level `web_tools` block is independent of the chat provider and still
+applies.
 
 ## Web tools
 
-Two paths reach the same capability, and the default is the client-side Agent
-path.
-
-`web_tools` is the standalone Search/Fetch client described in this section. The
-bundled DeepSeek presets enable the complete block, so `web_search` /
-`web_fetch` participate in the same function-tool loop as file and shell tools.
-DeepSeek documents the standalone APIs for agents and other custom workflows.
-The API bills successful requests; consult DeepSeek's current pricing page. The
-default block is:
+Web search and page fetching are configured in one top-level `web_tools` block,
+separate from the chat provider, mirroring how `provider` / `model` select a chat
+endpoint from `providers`:
 
 ```json
 "web_tools": {
   "enabled": true,
-  "base_url": "https://api.deepseek.com/v1/tools",
-  "search_path": "search",
-  "fetch_path": "fetch",
-  "timeout_seconds": 60,
-  "default_count": 10,
-  "max_count": 50,
-  "max_content_chars": 120000,
-  "default_need_content": false,
-  "min_rerank_score": 0,
-  "api_key_env": "DEEPSEEK_API_KEY",
-  "headers": {}
+  "provider": "auto",
+  "providers": {
+    "deepseek": {
+      "enabled": true,
+      "kind": "deepseek",
+      "base_url": "https://api.deepseek.com/v1/tools",
+      "search_path": "search",
+      "fetch_path": "fetch",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "timeout_seconds": 60,
+      "default_count": 10,
+      "max_count": 50,
+      "max_content_chars": 120000,
+      "default_need_content": false,
+      "min_rerank_score": 0,
+      "headers": {}
+    },
+    "tavily": {
+      "enabled": true,
+      "kind": "tavily",
+      "base_url": "https://api.tavily.com",
+      "api_key_env": "TAVILY_API_KEY"
+    }
+  }
 }
 ```
 
-`web_tools` wins when both are enabled. `deepseek.server_tools()` returns no
-server declarations, the local pair stays advertised, and the dispatcher accepts
-`web_search` / `web_fetch`. This precedence is deliberate: older MinimalCode
-settings can retain `server_tools.enabled: true`, but they must not hide the
-working Agent path. To use the Chatbot server tools, set
-`web_tools.enabled: false` and enable `server_tools`; a server-only Agent
-configuration emits one startup notice because DeepSeek recommends the
-standalone APIs for agent workflows.
+| Key | Default | Meaning |
+|---|---:|---|
+| `enabled` | `true` | Master switch for local web tools and DeepSeek server tools |
+| `provider` | `"auto"` | Vendor name from `providers`, or `auto` |
+| `providers.<name>.enabled` | `true` | Per-vendor switch |
+| `providers.<name>.kind` | vendor name | Adapter: `deepseek`, `tavily`, `brave`, `serper`, `exa`, `bocha`, `jina`, `searxng`, or `generic`; set `generic` for a custom vendor name |
+| `providers.<name>.base_url` | adapter default | API root; `generic` requires it |
+| `providers.<name>.fetch_base_url` | adapter default | Fetch API root; Serper defaults to `https://scrape.serper.dev`, Jina to `https://r.jina.ai`, others to `base_url` |
+| `providers.<name>.search_path` / `fetch_path` | adapter default | Endpoint paths; `generic` requires both |
+| `providers.<name>.api_key` / `api_key_env` | — | Vendor credential, resolved lazily; `require_api_key: false` makes a keyless vendor usable in `auto` mode |
+| `providers.<name>.timeout_seconds` | `60` | Request budget including retries |
+| `providers.<name>.default_count` / `max_count` | `10` / `20` | Search result bounds; the bundled DeepSeek preset raises `max_count` to `50` |
+| `providers.<name>.max_content_chars` | `120000` | Per-string truncation cap |
+| `providers.<name>.default_need_content` | `false` | What `web_search` sends when the model omits `need_content` |
+| `providers.<name>.min_rerank_score` | `0` | Drop lower-scored provider results |
+| `providers.<name>.trust_env` | proxy policy | Same meaning as on a chat provider |
+| `providers.<name>.headers` | `{}` | Extra vendor headers |
 
-`api_key` or `api_key_env` inside `web_tools` override the provider credential.
-When omitted, the provider API key is reused.
+### Routing: free vs paid
+
+`auto` selects the first usable vendor: DeepSeek when its block is enabled and a
+DeepSeek credential is available, otherwise the first other enabled vendor with
+a credential (the bundled order is DeepSeek, Tavily, Brave, Serper, Exa, Bocha,
+Jina, then the disabled-by-default local SearXNG). Missing credentials skip a
+vendor in `auto` mode; an explicit `provider` name always attempts that vendor.
+A provider-scoped `providers.<name>.web_tools` block from older settings is still
+accepted and mapped through the same router.
+
+The route depends on both the selected web vendor and the active chat provider:
+
+| Chat provider | Selected web vendor | Path |
+|---|---|---|
+| DeepSeek API (`api.deepseek.com`) | `deepseek` | Built-in free server tools `deepseek_web_search` / `deepseek_read_url`; `server_tools.web_search` / `read_url` can disable one |
+| Any other provider | `deepseek` | Local `web_search` / `web_fetch` calling the standalone Search/Fetch API; billed per successful request |
+| Any provider | `tavily`, `brave`, `serper`, `exa`, `bocha`, `jina`, `searxng`, `generic` | Local `web_search` / `web_fetch` through that vendor adapter |
+
+When a vendor has no fetch endpoint (Brave, Bocha, SearXNG), `web_fetch` falls
+back to a bounded direct HTTP GET with a small HTML-to-text extraction. The
+deepseek adapter uses `POST {base_url}/{search_path}` and
+`POST {base_url}/{fetch_path}` with the original `query`, `count`,
+`need_content`, `ori_question`, and `localization` contract. Other adapters
+translate those arguments to their native endpoints and normalize results into
+the same `title` / `url` / `content` / `rerank_score` shape.
+
+Adapter defaults and credentials: DeepSeek, Tavily, Bocha, and Jina send
+`Authorization: Bearer`, Serper sends `X-API-KEY`, Exa sends `x-api-key`, and
+Brave sends `X-Subscription-Token`. A custom header named `Authorization`,
+`X-API-Key`, or `X-Subscription-Token` suppresses the generated credential.
+Unknown search arguments are ignored, and every response is normalized to the
+`title` / `url` / `content` / `rerank_score` shape before the shared ordering
+and truncation pass.
+
+### Limits and safety
 
 Web requests that fail before receiving a response (`ConnectError`,
 `ConnectTimeout`, and `RemoteProtocolError`) are retried with capped
@@ -797,39 +859,26 @@ including retries.
 Search results are normalized before they reach the model: non-object entries are
 dropped, at most the requested count (capped by `max_count`) results are kept,
 and every string field is truncated to `max_content_chars` with a
-`<content truncated>` marker. `web_fetch` applies the same limit to page content
-and the title.
+`<content truncated>` marker. Results are then ordered by `rerank_score`
+(descending, ties keep the provider's order) and deduplicated by URL.
 
-The result list is then ordered by `rerank_score` (descending, ties keep the
-provider's order) and deduplicated by URL. Sorting happens before the
-duplicate check, so a mirrored page contributes its best-scoring copy instead of
-whichever copy the provider happened to return first. `min_rerank_score` drops
-results the provider scored below it — 1.5 is its own threshold for a good
-result, and `0` (the default) keeps everything. `default_need_content` is what
-`web_search` sends when the model omits `need_content`.
+`base_url` and its credential are trusted provider configuration. `web_fetch`
+validates that the requested target is HTTP(S); vendor endpoints fetch the page
+on our behalf, and direct-fetch vendors fetch it from this process. Only
+configure endpoints you trust, especially when they can reach private networks.
 
-The `web_search` query accepts the provider's search operators unchanged:
-`site:host`, `-site:host`, `-word`, `-"exact phrase"`, `"exact phrase"`,
-`lang:zh,en`, `after:2025`, `after:2025-01-01`, `before:2026`.
+Environment placeholders such as `${CUSTOM_PROVIDER_KEY}` in vendor blocks are
+expanded lazily when that vendor is resolved. A placeholder that stays unresolved
+raises a configuration error naming the variable; other vendors stay lazy, so an
+unused vendor with an unset variable never blocks startup.
 
-`web_tools.base_url` and its credential are trusted provider configuration.
-`web_fetch` validates that the requested target is HTTP(S), but the target URL
-is fetched by the configured provider rather than directly by MinimalCode.
-Only configure provider endpoints you trust, especially when they can reach
-private networks.
-
-Providers without an enabled `web_tools` block neither receive the two tool
-schemas nor can invoke them through the local dispatcher.
-
-Environment placeholders such as `${CUSTOM_PROVIDER_KEY}` are expanded when
-`Settings.provider_config()` resolves the active provider. A placeholder that
-stays unresolved raises a configuration error that names the variable, instead
-of being sent to the provider as literal text. Other providers stay lazy: their
-placeholders are only checked when they become active.
+Providers without an enabled `web_tools` route neither receive the local tool
+schemas nor can invoke them through the dispatcher; a DeepSeek chat whose route
+is `server` refuses replayed local calls so both paths cannot bill at once.
 
 ## Vision
 
-`read_image` is provider configuration, like `web_tools`. A `vision` block
+`read_image` is provider configuration. A `vision` block
 enables it and points at an OpenAI-compatible chat endpoint:
 
 ```json
@@ -862,7 +911,9 @@ below the provider's request-body limit (DeepSeek caps base64 requests at
 48 MiB and single images at 32 MiB). Formats are detected from file content;
 JPEG, PNG, GIF, and WebP are accepted. Images are read through the same
 workspace check as `read`, so files outside the workspace require
-`tools.allow_outside_workspace: true`.
+`tools.allow_outside_workspace: true`. The bundled `deepseek` preset enables
+`vision` with `deepseek-flash`, and `basalt` enables it with
+`Qwen4-35B-A3B-Basalt`; every other preset leaves `vision` off by default.
 
 ## Media tools
 

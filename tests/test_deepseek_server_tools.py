@@ -7,23 +7,15 @@ link whose `signature` is dropped so the next turn forgets the page.
 
 from __future__ import annotations
 
-import http.client
 import json
-import tempfile
-import threading
 import unittest
-from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import httpx2
 
-from minimalcode.config import load_settings
-from minimalcode.deepseek import features, is_deepseek_api, server_tools
+from minimalcode.deepseek import features, server_tools
 from minimalcode.errors import ProviderError
 from minimalcode.provider import OpenAICompatibleProvider
-from minimalcode.webui import create_server
-from minimalcode.webui.runtime import WebRuntime
 
 _API = "https://api.deepseek.com/v1"
 _SERVER_TOOLS = {"enabled": True, "web_search": True, "read_url": True}
@@ -128,14 +120,6 @@ class MalformedContainerTests(unittest.TestCase):
 
 
 class CapabilityTests(unittest.TestCase):
-    def test_the_deepseek_web_app_gets_none_of_it(self) -> None:
-        config = _config(protocol="deepseek_web", base_url="https://chat.deepseek.com")
-        result = features(config)
-        self.assertFalse(result["available"])
-        self.assertIn("web-app", result["reason"])
-        self.assertEqual(server_tools(config), ())
-        self.assertFalse(is_deepseek_api(config))
-
     def test_another_endpoint_gets_none_of_it(self) -> None:
         config = _config(base_url="https://api.openai.com/v1")
         result = features(config)
@@ -353,21 +337,6 @@ class ChatServerToolTests(unittest.TestCase):
         self.assertEqual(provider.server_tools, ())
         with self.assertRaisesRegex(ProviderError, "api.deepseek.com"):
             provider.set_server_tools(["deepseek_web_search"])
-
-    def test_the_web_protocol_never_declares_them(self) -> None:
-        def handler(request: httpx2.Request) -> httpx2.Response:
-            raise AssertionError("no request expected")
-
-        provider = self._provider(
-            _config(
-                protocol="deepseek_web",
-                base_url="https://chat.deepseek.com",
-                stream=False,
-            ),
-            handler,
-        )
-        self.assertEqual(provider.server_tools, ())
-        self.assertEqual(provider._server_tool_declarations(), [])
 
 
 class AnthropicServerToolTests(unittest.TestCase):
@@ -659,184 +628,3 @@ class ResponsesServerToolTests(unittest.TestCase):
         self.assertEqual(items[0]["signature"], "sig-1")
         self.assertEqual(items[-1]["type"], "message")
         self.assertEqual(items[-1]["role"], "assistant")
-
-
-class _FakeProvider:
-    """Stands in for the wire protocol so the runtime builds without a key."""
-
-    name = "deepseek"
-    model = "deepseek-flash"
-    thinking = "high"
-    context_window = 100_000
-    server_tool_events = False
-
-    def __init__(self) -> None:
-        self.config = _config()
-        self.deepseek = features(self.config)
-        self.safety_level = "low"
-        self.server_tools: tuple[str, ...] = ()
-        self.closed = False
-
-    def set_server_tools(self, names) -> None:
-        self.server_tools = tuple(names)
-
-    def set_safety_level(self, level: str) -> None:
-        self.safety_level = level
-
-    def stream_chat(self, messages, *, tools=None, on_text=None, on_thinking=None):
-        raise AssertionError("no turn expected")
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakeMedia:
-    enabled = True
-    documents_enabled = True
-    ocr_enabled = True
-    asr_enabled = True
-    tts_enabled = True
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, Any]] = []
-
-    def upload(self, filename, data, purpose=None):
-        self.calls.append(("upload", (filename, data, purpose)))
-        return {
-            "file_id": "file-api-1",
-            "filename": filename,
-            "purpose": purpose or "text_recognition",
-        }
-
-    def ocr(self, filename, data, purpose=None):
-        self.calls.append(("ocr", (filename, data, purpose)))
-        return {"page_count": 2, "text": "page one", "truncated": False}
-
-    def transcribe(self, filename, data):
-        self.calls.append(("asr", (filename, data)))
-        return {"text": "hello", "duration_ms": 1200}
-
-    def speech(self, text, *, voice_id=None, audio_format=None):
-        self.calls.append(("tts", text))
-        return {"audio": b"RIFFwave", "format": "wav", "voice_id": "stella"}
-
-    def close(self) -> None:
-        pass
-
-
-class RuntimeFeatureTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.home = Path(self.tmp.name) / "home"
-        self.workspace = Path(self.tmp.name) / "project"
-        self.workspace.mkdir()
-        self.settings = load_settings(self.home)
-        self.provider = _FakeProvider()
-        self.media = _FakeMedia()
-        patcher = patch(
-            "minimalcode.webui.runtime.create_provider",
-            lambda *args, **kwargs: (self.provider, "deepseek", "deepseek-flash"),
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        media_patcher = patch(
-            "minimalcode.webui.runtime.ProviderMediaClient",
-            lambda *args, **kwargs: self.media,
-        )
-        media_patcher.start()
-        self.addCleanup(media_patcher.stop)
-        self.runtime = WebRuntime(self.settings, self.workspace)
-        self.addCleanup(self.runtime.close)
-
-    def test_switches_reach_the_provider(self) -> None:
-        # The provider exists once the agent is built; before that the switch is
-        # remembered and applied at construction.
-        self.runtime._ensure_agent()
-        state = self.runtime.set_web_search(True)
-        self.assertTrue(state["web_search"])
-        self.assertEqual(state["web_search_mode"], "server")
-        self.assertEqual(
-            self.provider.server_tools,
-            ("deepseek_web_search", "deepseek_read_url"),
-        )
-        # The tool runtime follows the provider, so a replayed local call cannot
-        # slip through while the server-side tool already covers it.
-        agent_tools = self.runtime._agent.tools
-        self.assertEqual(
-            agent_tools.server_tools, ("deepseek_web_search", "deepseek_read_url")
-        )
-        from minimalcode.errors import ToolError
-
-        with self.assertRaisesRegex(ToolError, "server-side tool"):
-            agent_tools.dispatch("web_search", {"query": "q"})
-        state = self.runtime.set_web_search(False)
-        self.assertEqual(self.provider.server_tools, ())
-        self.assertEqual(state["web_search_mode"], "off")
-        self.runtime.set_safety(True)
-        self.assertEqual(self.provider.safety_level, "high")
-
-    def test_the_switch_also_turns_on_the_standalone_api(self) -> None:
-        # An older settings file kept `web_tools` on and `server_tools` off. The
-        # Search API is a real web path, so the composer switch must be offered
-        # and must turn on instead of refusing with "not available here".
-        self.runtime._ensure_agent()
-        self.provider.config["web_tools"] = dict(_WEB_TOOLS)
-        self.provider.config["server_tools"] = {"enabled": False}
-        self.provider.deepseek = features(self.provider.config)
-        state = self.runtime.describe()
-        self.assertTrue(state["web_search_available"])
-        self.assertFalse(state["deepseek"]["web_search"])
-        state = self.runtime.set_web_search(True)
-        self.assertEqual(state["web_search_mode"], "local")
-
-    def test_the_switch_stays_shut_when_no_web_path_exists(self) -> None:
-        from minimalcode.config import ConfigError
-
-        self.runtime._ensure_agent()
-        self.provider.config["server_tools"] = {"enabled": False}
-        self.provider.config["web_tools"] = {"enabled": False}
-        self.provider.deepseek = features(self.provider.config)
-        self.assertFalse(self.runtime.describe()["web_search_available"])
-        with self.assertRaisesRegex(ConfigError, "not available"):
-            self.runtime.set_web_search(True)
-
-    def test_uploads_queue_and_cancel_documents(self) -> None:
-        state = self.runtime.attach_document("report.pdf", b"%PDF-1.4", None)
-        self.assertEqual(state["attachments"][0]["file_id"], "file-api-1")
-        self.assertEqual(state["state"]["attachments"][0]["filename"], "report.pdf")
-        state = self.runtime.detach_document("file-api-1")
-        self.assertEqual(state["attachments"], [])
-
-    def test_ocr_speech_and_transcription_go_through_the_media_client(self) -> None:
-        self.assertEqual(
-            self.runtime.recognize_text("scan.pdf", b"x")["text"], "page one"
-        )
-        self.assertEqual(self.runtime.transcribe("voice.wav", b"x")["text"], "hello")
-        audio = self.runtime.speak("你好")
-        self.assertEqual(audio["audio"], b"RIFFwave")
-
-    def test_an_upload_route_reads_raw_bytes(self) -> None:
-        server = create_server(self.runtime, "127.0.0.1", 0)
-        port = server.server_address[1]
-        thread = threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-        )
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        self.addCleanup(thread.join, 10)
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
-        try:
-            connection.request(
-                "POST",
-                "/api/attach?name=report.pdf",
-                body=b"%PDF-1.4",
-                headers={"Content-Type": "application/octet-stream"},
-            )
-            response = connection.getresponse()
-            payload = json.loads(response.read())
-        finally:
-            connection.close()
-        self.assertEqual(response.status, 200)
-        self.assertEqual(payload["attachments"][0]["filename"], "report.pdf")

@@ -69,16 +69,11 @@ STABLE_PACKAGES = (
     *REMOVED_NAMES,
     "minimalcode.computer_use",
     "minimalcode.mcp",
-    "minimalcode.webui",
 )
 
 RUNTIME_ASSETS = {
     "minimalcode/defaults.json",
     "minimalcode/computer_use/windows_uia.ps1",
-    "minimalcode/provider/sha3_wasm_bg.wasm",
-    "minimalcode/webui/assets/index.html",
-    "minimalcode/webui/assets/app.css",
-    "minimalcode/webui/assets/app.js",
 }
 
 

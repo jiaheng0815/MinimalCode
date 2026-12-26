@@ -4,14 +4,13 @@
 
 MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少启动开销、交互层级和上下文浪费，不提供炫技式 TUI。
 
-当前版本：`1.13.0`。运行时依赖只有 `httpx2`（`deepseek_web` 协议额外需要可选的 `wasmtime`），Python 3.11–3.13。
+当前版本：`1.13.0`。运行时依赖只有 `httpx2`，Python 3.11–3.13。本文还包含 Unreleased 变更（见[升级指南](#升级指南)）。
 
 ## 目录
 
 - [特性](#特性)
 - [安装](#安装)
 - [快速开始](#快速开始)
-- [网页界面](#网页界面)
 - [CLI 参考](#cli-参考)
 - [交互命令](#交互命令)
 - [工具](#工具)
@@ -38,11 +37,11 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 
 ### 接入与协议
 
-- **协议**：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 DeepSeek 网页版（`deepseek_web`），其他兼容供应商只需配置。Anthropic 供应商可加 `"prompt_cache": true`，把 system 提示与工具定义标记为一个缓存前缀，工具循环里每轮重发的大段静态内容按缓存读取计费；默认关闭，因为并非所有 Messages 兼容端点都接受 `cache_control`。
-- **多供应商切换**：内置 39 个供应商预设（34 家托管服务 + `ollama` / `lmstudio` / `vllm` / `ninfer` / `llama` 五个本地服务），各自的 API key 走对应厂商的环境变量；交互中可用 `/model 供应商/模型`，也可直接输入 `/model <模型>` 自动识别供应商，会话历史保留。
-- **模型与上下文自动识别**：`--model`、`config set-model` 和网页设置会根据 GPT、Claude、Gemini、DeepSeek、Qwen 等模型家族选择对应预设，并自动解析模型级上下文窗口；自定义及本地接入点还可从 `/models`、Ollama `/api/show` 或 LM Studio 元数据中获取。
-- **同时使用多家 API**：一个会话只用一个聊天接入点，但其它已配置的接入点仍可各司其职。只要配置里有一个 DeepSeek API 接入点（当前对话不在它上面也行），OCR、语音识别、语音朗读和默认的独立 Search/Fetch 联网工具就由那个接入点提供；服务端联网工具、文档解析、内容安全和会话标题这类「写在请求里」的能力，仍然要求当前聊天接入点就是 `api.deepseek.com`。详见[同时使用多家 API](#同时使用多家-api)。
-- **自定义 API**：`minimalcode config add-provider` 或网页端的「自定义 API…」，写入任意 OpenAI 兼容、Anthropic 兼容或 DeepSeek 接入点。只新增 `providers.<name>`，内置预设保持不变。详见[自定义接入点](#自定义接入点)。
+- **协议**：OpenAI Chat Completions、OpenAI Responses 与 Anthropic Messages，其他兼容供应商只需配置。Anthropic 供应商可加 `"prompt_cache": true`，把 system 提示与工具定义标记为一个缓存前缀，工具循环里每轮重发的大段静态内容按缓存读取计费；默认关闭，因为并非所有 Messages 兼容端点都接受 `cache_control`。
+- **多供应商切换**：内置 39 个供应商预设（33 家托管服务 + `ollama` / `lmstudio` / `vllm` / `ninfer` / `llama` / `basalt` 六个本地服务），各自的 API key 走对应厂商的环境变量；交互中可用 `/model 供应商/模型`，也可直接输入 `/model <模型>` 自动识别供应商，会话历史保留。
+- **模型与上下文自动识别**：`--model`、`config set-model` 和交互式 `/model <模型>` 会根据 GPT、Claude、Gemini、DeepSeek、Qwen 等模型家族选择对应预设，并自动解析模型级上下文窗口。
+- **同时使用多家 API**：一个会话只用一个聊天接入点，但其它已配置的接入点仍可各司其职。只要配置里有一个 DeepSeek API 接入点（当前对话不在它上面也行），OCR、语音识别、语音朗读就由那个接入点提供；联网工具由顶层 `web_tools` 单独选择厂商，DeepSeek 聊天可选免费服务端搜索，其它聊天走本地适配器。详见[同时使用多家 API](#同时使用多家-api)。
+- **自定义 API**：`minimalcode config add-provider` 写入任意 OpenAI 兼容、Anthropic 兼容或 DeepSeek 接入点。只新增 `providers.<name>`，内置预设保持不变。详见[自定义接入点](#自定义接入点)。
 
 ### 工具与执行
 
@@ -55,12 +54,11 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 
 ### 联网与多模态
 
-- **联网工具**：DeepSeek 预设默认启用独立的 Search/Fetch API，`web_search` / `web_fetch` 作为普通函数工具参与 Agent 工具循环；这条路径适用于带自定义工具调用的 Agent，按 DeepSeek 的成功请求价格计费。`server_tools` 仍可显式打开 `deepseek_web_search` / `deepseek_read_url`，但它面向 Chatbot 会话，只在关闭独立 `web_tools` 时生效。
-- **网页端 DeepSeek 能力**（请求侧仅 `api.deepseek.com`）：网页端有「联网搜索」「内容安全」开关、文档上传（Files API + `file_id`）、OCR 取字、语音输入（自拼 16 位 PCM WAV）与朗读回答。换成不支持的聊天接入点时，请求侧开关直接隐藏并给出原因，不会发出注定 400 的请求。
+- **联网工具**：`web_search` / `web_fetch` 由顶层 `web_tools` 独立配置，与聊天模型分开；`provider` 取 `"auto"` 或某个厂商名，`providers` 里为 DeepSeek、Tavily、Brave、Serper、Exa、Bocha、Jina、SearXNG 或自定义 REST 端点保存端点、密钥与上限。`auto` 优先选择已配置的 DeepSeek，其次选择有可用 Key 的其它厂商。聊天接入点是 DeepSeek API 且选用 DeepSeek 搜索时，自动改用服务端自带的免费 `deepseek_web_search` / `deepseek_read_url`；其它厂商聊天使用 DeepSeek 搜索时走按成功请求计费的独立 Search/Fetch API。
 - **搜索质量**：结果按 `rerank_score` 排序后去重，镜像页只保留分数最高的一份；`min_rerank_score` 可过滤低质结果；`web_search` 的 query 支持 `site:`、`-site:`、`-词`、`"精确短语"`、`lang:zh,en`、`after:`、`before:` 等搜索语法。
 - **文件与语音**（DeepSeek 工具 API）：`ocr` 逐页识别 PDF / Word / PowerPoint / 图片；`transcribe` 把音频转写成文字（语音输入）；`speech` 把文本合成为音频写入工作区（语音输出）；`/attach` 上传文档拿 `file_id`，随下一条消息交给模型按原始版式阅读（含文档里的图）；`/listen` 转写后直接作为消息发送，`/say` 朗读指定文本或上一条回答。图像、OCR、语音与网页四个客户端共用一套代理与重试策略。这些接口按页 / 按音频秒 / 按字符计费，所以**不做自动重试**，超限文件在离开本机前就被拒绝。
 - **图像理解**：`read_image` 交给供应商 `vision` 配置指向的任意 OpenAI 兼容端点，格式按文件内容判断（JPEG / PNG / GIF / WebP）；交互模式下空回车可以直接读取剪贴板里的图片。详见[图像理解](#图像理解)。
-- **Computer Use**：Windows 下可选择观察并控制已打开的应用窗口。UIA 使用持久工作进程并复用元素句柄；鼠标移动/点击/滚轮使用单批绝对坐标事件，Unicode 文本和快捷键批量发送。动作后默认只刷新无障碍状态，截图与视觉识别按需开启。默认关闭。
+- **Computer Use**：Windows 下可选择观察并控制已打开的应用窗口。UIA 使用持久工作进程并复用元素句柄；鼠标移动/点击/滚轮使用单批绝对坐标事件，Unicode 文本和快捷键批量发送。动作后默认只刷新无障碍状态，截图与视觉识别按需开启；`wait` 可以等待异步界面文本出现，`scroll` 可以直接滚动到无障碍元素，缩放截图会同时返回原窗口坐标比例。默认关闭。
 
 ### 会话与上下文
 
@@ -72,7 +70,6 @@ MinimalCode 是一个面向终端编码任务的轻量 Agent。它优先减少�
 
 ### 界面与可观测性
 
-- **网页界面**：`minimalcode --web` 在本地起一个聊天页面（一个 HTML + 一个 CSS + 一个 JS，随 wheel 一起安装，没有构建步骤与前端依赖）。页面里可以直接换 API 厂家、API 格式、模型和 API Key，也可以选一个本地文件夹作为 agent 的工作目录；工具仍走同一套 `ToolRuntime`、沙箱、白名单与只读模式，页面只是同一个 agent 的另一个前端。
 - **纯文本输出**：流式打印，在交互终端中增量渲染 Markdown 高亮，不使用 Rich、Textual 或其他 UI 框架；stdout 只放回答，工具活动走 stderr。
 - **脚本友好**：`--json` 输出机器可读结果，stdout 与工具活动分离。
 - **用量可见**：每次任务结束在 stderr 打印本轮 token 用量（prompt、completion、total，以及非零的 cached/reasoning）。供应商没有返回 usage 时按字符宽度估算并标注 `(estimated)`，不会把猜出来的数字当成计费结果。
@@ -98,7 +95,7 @@ minimalcode init
 
 `init` 会在配置目录写入 `settings.json` 并创建 `sessions/`。首次正常运行如果发现配置缺失，也会自动生成，因此这一步是可选的。
 
-要求 Python 3.11–3.13。安装 `ripgrep`（`rg`）是可选的，但会让 `grep` / `find` 更快，并获得更完整的 ripgrep 语义。`deepseek_web` 协议需要可选的 wasm 运行时：`python -m pip install "minimalcode[deepseek-web]"`。
+要求 Python 3.11–3.13。安装 `ripgrep`（`rg`）是可选的，但会让 `grep` / `find` 更快，并获得更完整的 ripgrep 语义。
 
 ## 快速开始
 
@@ -111,7 +108,7 @@ minimalcode
 
 交互模式启动后会显示供应商/模型、当前工作区、shell 和会话文件路径。
 
-输入支持多行：按 `Ctrl+Enter` 在当前消息中插入换行，按普通 `Enter` 提交；行尾写 `\` 回车也可继续下一行（`... ` 提示符），行尾 `\\` 表示字面反斜杠。也可以直接粘贴整段长文本，粘贴块里的换行不会被当作多次提交，整段内容作为一条消息发送。交互式终端里长行自动换行后，退格删到下一行第一个字符时会回到上一行末尾继续删除；CJK 宽字符按实际终端宽度排版。`-p` 或管道输入仍按普通文本读取，不做交互式改写。
+输入支持多行：按 `Ctrl+Enter` 在当前消息中插入换行，按普通 `Enter` 提交；行尾写 `\` 回车也可继续下一行（`... ` 提示符），行尾 `\\` 表示字面反斜杠。也可以直接粘贴整段长文本，粘贴块里的换行不会被当作多次提交，整段内容作为一条消息发送。交互式终端里长行自动换行后，退格删到下一行第一个字符时会回到上一行末尾继续删除；CJK 宽字符按实际终端宽度排版。`Tab` / `Shift+Tab` 会补全并循环斜杠命令，`Up` / `Down` 在逻辑行之间移动，到达首尾后浏览保存在配置目录 `history.jsonl` 的多行输入历史（最多 500 条、每条 20000 字符，重复提交只保留最新一条）；`Ctrl+Left/Right`（或 `Alt+B/F`）按词移动，`Ctrl+A/E` 到行首/行尾，`Ctrl+U/K/W` 删除到行首、行尾或上一个词，`Delete` 删除光标处字符，`Ctrl+L` 重绘输入行。`-p` 或管道输入仍按普通文本读取，不做交互式改写。
 
 如果剪贴板里是图片，先按终端的粘贴快捷键（Windows 为 `Ctrl+V`，macOS 为 `Cmd+V`，多数 Linux 终端为 `Ctrl+Shift+V`）再回车即可发送：终端本身无法把图片粘进输入行，所以 MinimalCode 把空回车当作读取剪贴板的信号。随后可以输入要一起发送的问题再回车；直接回车则让视觉模型完整描述图片。图片不需要事先保存成文件，由供应商 `vision` 配置的视觉模型转成文字描述后随消息一起发给主模型；未配置 `vision` 时该功能不可用。
 
@@ -123,26 +120,6 @@ minimalcode -p "运行测试并总结" --json
 ```
 
 `-p/--print` 表示非交互执行，必须同时给出提示词或通过标准输入管道传入；`--json` 隐含该模式。
-
-## 网页界面
-
-```powershell
-minimalcode --web
-minimalcode --web --web-port 9000 --cwd D:\work\repo --provider deepseek -m deepseek-flash
-```
-
-打开 `http://127.0.0.1:8090/` 就是一个聊天页面，界面按 [deepseek-ai/chat-demo](https://github.com/deepseek-ai/chat-demo) 做：左侧 261px 侧边栏（品牌名、开启新对话、新建文件夹、文件夹 + 对话的两级会话列表、底部设置），中间 840px 消息列，用户消息是右对齐气泡、助手回答渲染 Markdown，底部是 24px 圆角输入框加圆形发送按钮，浅色 / 深色两套主题。它和终端里是同一个 agent：
-
-- 侧边栏是「文件夹 / 对话」两级：先在「新建文件夹」建一个分类，再把对话移进去（对话悬停出现「移入文件夹」与「删除对话」两个按钮，文件夹标题悬停可以重命名或删除；删除文件夹只是把里面的对话放回「未分类」）。点一条对话就接着聊，点文件夹标题折叠或展开，折叠状态记在浏览器本地。文件夹与归属存在配置目录的 `webui/folders.json`，会话 JSONL 文件本身不动，所以终端里的 `--continue` 看到的还是同一份记录。
-- 「删除对话」会真的把这条会话从 `sessions/` 里删掉（不可撤销），删掉的正好是当前打开的那条时页面回到新对话状态。
-- 设置（左侧栏底部）分「模型设置」和「通用设置」两页：**API 厂家**、**API 格式**、**模型**、**API Key**，以及主题和工作目录。模型输入框会显示识别到的供应商和上下文窗口；选择「自动识别（按模型）」后会直接写入对应供应商。保存后写回 `settings.json`（只写你改动的键，`${VAR}` 占位符与内置预设保持原样），下一次请求立即生效，不用重启；关掉页面再打开也还在。
-- 「API 厂家」列表末尾是「自定义 API…」：填一个名称（`[A-Za-z0-9][A-Za-z0-9._-]{0,31}`）和接入地址，选好格式与模型，保存后它就和内置预设一样出现在列表里并立即切换过去。远程接入点必须带 API Key，`127.0.0.1` / `localhost` 这类本地服务可以留空（会写成 `require_api_key: false`）。名称重复会被拒绝，内置预设不会被覆盖。
-- 「联网搜索」在两条路任一可用时出现：默认是任一 DeepSeek 接入点启用的 `web_tools`（本进程调用独立 Search/Fetch API，工具名是 `web_search` / `web_fetch`）；显式关闭 `web_tools` 后，当前聊天接入点若是 DeepSeek API，则可用服务端 `deepseek_web_search` / `deepseek_read_url`。「内容安全」只在当前聊天接入点是 `api.deepseek.com` 时出现，打开后发送 `safety_check.level: high`，命中风险时拒答。两者都不再可用时按钮直接隐藏，悬停提示原因，不会发出注定 400 的请求。
-- 输入框上方还有附件、OCR 与语音入口：附件走 Files API 上传，拿到的 `file_id` 随下一条消息交给模型按原始版式阅读（含文档里的图）；OCR 识别 PDF / Office / 图片里的文字后直接填进输入框；麦克风录一段话（前端自拼 16 kHz 单声道 WAV）转写成文字再发送；回答下方可以朗读。这些接口是独立的 HTTP 调用，所以当前对话换成别的厂家、而配置里仍有一个 DeepSeek API 接入点时，OCR / 语音 / 朗读照常可用（由那个接入点的 Key 与地址执行）；附件和内容安全因为要写在聊天请求里，仍然跟着当前接入点走。
-- `Enter` 发送、`Shift+Enter` 换行；回答按 SSE 流式追加。每次模型请求在页面上是一个独立段落，段内固定「思考 → 正文 → 工具」，所以工具循环的多轮不会把思考和正文各堆成一大块，正文也不会跑进思考区。思考块默认展开、刷新后仍然在，点标题（或聚焦后按 `Enter`/空格）折叠成「已思考（用时 N 秒）」，再点一次展开；折叠过一次之后新页面也跟着折叠，这个偏好只存在浏览器本地。
-- `--web-host` 默认只绑定 `127.0.0.1`，`Host`/`Origin` 不匹配的请求一律 403：页面能执行工具，所以不能被别的网页跨域驱动。确实要从别的机器访问时用 `--web-host 0.0.0.0`；服务会自动生成随机 API 令牌并在启动时打印一次，浏览器用 `#token=<令牌>` 打开页面，令牌随后会从地址栏移除，所有 `/api/*` 请求都需要它。
-
-`--web` 不能和提示词、`--session`、`--continue` 一起用；`--read-only`、`--sandbox-*`、`--no-session`、`--provider`、`--model` 仍然生效（它们只决定页面启动时的初始状态）。
 
 ## CLI 参考
 
@@ -167,9 +144,6 @@ minimalcode [prompt ...] [options]
 | `--read-only` | 只保留 `read`、`read_range`、`grep`、`find`、`read_image`、`web_search`、`web_fetch`、`ocr`、`transcribe`，以及 MCP 服务器标记为只读的工具；拒绝任何可能改动工作区的工具 |
 | `--cwd <dir>` | 指定工作区 |
 | `--home <dir>` | 指定配置目录，默认 `~/.MinimalCode` |
-| `--web` | 启动本地网页界面代替终端交互；不能与提示词、`--session`、`--continue` 同用 |
-| `--web-host <host>` | 网页界面绑定地址，默认 `127.0.0.1`（只绑回环） |
-| `--web-port <port>` | 网页界面端口，默认 `8090`；`0` 表示由系统分配 |
 | `--sandbox`, `--no-sandbox` | 开启/关闭沙箱执行层（默认关闭，等价于默认 `--no-sandbox`）。无论开关，文件工具的工作区与敏感文件边界都生效 |
 | `--sandbox-backend <name>` | `auto`、`local`、`bwrap`、`firejail`、`sandbox-exec`、`docker` |
 | `--sandbox-root <path>` | 额外允许的读写根，可重复 |
@@ -245,18 +219,18 @@ JSON 输出字段：
 | `shell` | 在配置的 shell 中执行命令 | `command`、`timeout`、`cwd` |
 | `grep` | 正则搜索文本，返回 `path:line:text` | `pattern`、`path`、`glob`、`max_results` |
 | `find` | 按 glob 查找文件 | `pattern`、`path`、`max_results` |
-| `web_search` | DeepSeek 预设默认由 `web_tools` 提供，本进程调用独立 Search API；关闭 `web_tools` 后可退回服务端 `deepseek_web_search` | `query`、`count`、`need_content`、`ori_question`、`localization` |
-| `web_fetch` | 默认由 `web_tools` 提供，本进程调用 Fetch API；关闭 `web_tools` 后可退回服务端 `deepseek_read_url` | `url` |
+| `web_search` | 由顶层 `web_tools` 选择厂商；DeepSeek 聊天 + DeepSeek 搜索自动用服务端 `deepseek_web_search`，否则调用本地适配器（DeepSeek 按次计费） | `query`、`count`、`need_content`、`ori_question`、`localization` |
+| `web_fetch` | 与 `web_search` 共用顶层 `web_tools.provider`；DeepSeek 聊天自动用服务端 `deepseek_read_url`，否则调用厂商 Fetch 或直连回退 | `url` |
 | `ocr` | 逐页识别 PDF / Word / PowerPoint / 图片中的文字 | `path`、`purpose` |
 | `transcribe` | 把 16 位 PCM WAV 或 Ogg Opus 音频转写成文字 | `path` |
 | `speech` | 把文本合成为音频并写入工作区 | `text`、`path`、`voice_id` |
 | `read_image` | 读取本地图片并交给配置的 OpenAI 兼容视觉端点，返回描述或对 `prompt` 的回答 | `path`、`prompt` |
-| `computer` | 观察或控制 Windows GUI；组合按需截图视觉识别与持久 UIA，支持移动、点击、输入、快捷键、滚动、拖拽和赋值 | `action`、`window_id`、`observation_id`、`element_index`、`x`、`y`、`text`、`key`、`screenshot`、`vision` |
+| `computer` | 观察或控制 Windows GUI；组合按需截图视觉识别与持久 UIA，支持移动、点击、输入、快捷键、滚动、拖拽、赋值和等待 | `action`、`window_id`、`observation_id`、`element_index`、`x`、`y`、`scroll_x`、`scroll_y`、`text`、`key`、`timeout_ms`、`screenshot`、`vision` |
 | `subagent` | 在子 shell 中启动一个新的 `minimalcode`，只返回它的最终答复 | `task`、`cwd`、`timeout`、`max_turns` |
 
-联网默认走 Agent 路径：DeepSeek 预设带完整的 `web_tools` 块并设 `enabled: true`，因此 `web_search` / `web_fetch` 会出现在函数工具列表中。独立 Search/Fetch API 按成功请求计费，具体价格以 DeepSeek 定价页为准；启用它时即使旧配置还写着 `server_tools.enabled: true`，服务端工具也不会覆盖本地工具。要显式使用服务端 Chatbot 工具，请关闭 `web_tools`。
+联网工具的提供方在顶层 `web_tools` 中单独配置（不再挂在聊天供应商里）。DeepSeek 聊天 + DeepSeek 搜索自动使用服务端免费工具；其它组合使用本地 `web_search` / `web_fetch` 适配器，DeepSeek 适配器按成功请求计费。具体价格以 DeepSeek 定价页为准。
 
-`web_search`、`web_fetch` 由供应商的 `web_tools` 配置启用；`read_image` 由供应商的 `vision` 配置启用；`ocr`、`transcribe`、`speech` 由 DeepSeek 接入点的 `media` 配置启用（当前供应商没有 `media` 时，会用配置里另一个可用的 DeepSeek 接入点），写哪个 `*_path` 就开哪项能力。未启用的供应商既收不到对应的工具定义，直接调用也会被拒绝。
+`web_search`、`web_fetch` 由顶层 `web_tools` 配置启用；`read_image` 由供应商的 `vision` 配置启用；`ocr`、`transcribe`、`speech` 由 DeepSeek 接入点的 `media` 配置启用（当前供应商没有 `media` 时，会用配置里另一个可用的 DeepSeek 接入点），写哪个 `*_path` 就开哪项能力。未启用的供应商既收不到对应的工具定义，直接调用也会被拒绝。
 
 `computer` 由顶层 `computer_use.enabled` 显式开启，并且只在 Windows 上提供。`--read-only` 始终移除它，`tools.allow` 仍需放行 `computer`。
 
@@ -318,7 +292,7 @@ MinimalCode 可以作为 MCP 客户端，把外部服务器的工具并入同一
 - 交互模式下也可以直接从剪贴板粘贴图片：按终端的粘贴快捷键后再回车（Windows `Ctrl+V`、macOS `Cmd+V`、多数 Linux 终端 `Ctrl+Shift+V`），不需要先保存文件。MinimalCode 调用同一个 `vision` 配置读取剪贴板图片并生成描述；图片超过 `max_image_bytes`、剪贴板里没有图片或读取失败时会报错并继续会话。
 - `prompt` 可选；缺省时要求模型详细描述图片并逐字转写可见文字，结果超过 `max_chars` 时截断并标记 `<description truncated>`。
 - `read_image` 和其他文件工具一样受工作区限制，读取工作区外的图片需要 `tools.allow_outside_workspace`。
-- 内置默认配置只为 DeepSeek 打开了 `vision`（`deepseek-flash`），其他供应商默认关闭，需要时按上面的结构自行添加。视觉请求始终发给当前聊天接入点的 `vision` 端点，不会借用另一个 DeepSeek 接入点。
+- 内置默认配置为 `deepseek`（`deepseek-flash`）与 `basalt`（`Qwen4-35B-A3B-Basalt`）打开了 `vision`，其他供应商默认关闭，需要时按上面的结构自行添加。视觉请求始终发给当前聊天接入点的 `vision` 端点，不会借用另一个 DeepSeek 接入点。
 
 ### Computer Use
 
@@ -343,9 +317,9 @@ Computer Use 是 Windows 原生 GUI 工具，默认关闭。启用后可以使�
 工作流是严格的两步循环：
 
 1. `computer` 的 `open_url` 可以在默认浏览器打开 HTTP(S) 页面；`list` 列出可控制窗口，`observe` 用窗口 ID 获取 UIA 无障碍树、焦点、选区和元素索引，并返回一次性 `observation_id`。`observe` 默认抓取截图并使用 `computer_use.vision`；只要无障碍数据时传 `screenshot: false`。截图不进入文本上下文，相同截图和问题的成功识别最多缓存 16 条。
-2. `click`、`move`、`type`、`key`、`scroll`、`drag`、`set_value` 或 `activate` 必须携带最新 `observation_id`，一次只执行一个动作，完成后刷新无障碍树。动作后的刷新默认不截图、不调用视觉模型；需要本地截图时传 `screenshot: true`，需要新图片描述时传 `vision: true`。令牌超过 `computer_use.observation_ttl_seconds`、元素陈旧或外部窗口变化时都必须重新观察。
+2. `click`、`move`、`type`、`key`、`scroll`、`drag`、`set_value`、`activate` 或 `wait` 必须携带最新 `observation_id`。普通动作一次只执行一个，完成后刷新无障碍树；动作后的刷新默认不截图、不调用视觉模型，需要本地截图时传 `screenshot: true`，需要新图片描述时传 `vision: true`。`wait` 可用 `text` 等待异步界面中出现指定文本，并用 `timeout_ms`（默认 5000，最大 30000）限时轮询；超时会返回 `matched: false` 和新的可用令牌。`scroll` 既可传坐标，也可传当前观察里的 `element_index`。令牌超过 `computer_use.observation_ttl_seconds`、元素陈旧或外部窗口变化时都必须重新观察。
 
-坐标是相对目标窗口左上角的像素。优先按无障碍树中的 `element_index` 调用 UI Automation 模式；没有可用模式时才回退到元素中心坐标。文本输入要求先点击编辑控件并观察焦点，`type` 只接受普通文本，换行、Tab 等控制键用 `key`。
+坐标是相对目标窗口左上角的像素。优先按无障碍树中的 `element_index` 调用 UI Automation 模式；没有可用模式时才回退到元素中心坐标。截图被 `max_screenshot_width` 缩小时，观察结果会同时给出原窗口尺寸与 `scale_x` / `scale_y`，视觉提示要求模型换算回原窗口坐标，避免把缩略图坐标直接用于点击。文本输入要求先点击编辑控件并观察焦点，`type` 只接受普通文本，换行、Tab 等控制键用 `key`。
 
 安全限制固定生效：终端、PowerShell、命令提示符、Windows 安全中心、文件资源管理器、密码管理器、屏幕覆盖层和登录/凭据窗口不会出现在目标列表中；Windows/Meta 键、`Alt+F4`、`Ctrl+Shift+Esc`、`Ctrl+Alt+Delete` 会被拒绝。删除、提交表单或消息、上传文件、安装软件、修改权限等外部可见动作仍需用户明确确认。`allowed_apps` 可以进一步把目标限制为进程名列表，例如 `["mspaint", "notepad"]`。
 
@@ -377,8 +351,8 @@ Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用�
 ├── settings.json   # 自动创建，与包内 defaults.json 深度合并
 ├── SYSTEM.md       # 可选，替换默认系统提示词
 ├── AGENTS.md       # 可选，全局规则
-├── sessions/       # 按工作区分组的 JSONL 会话
-└── webui/          # 网页端专用：folders.json 记住文件夹归属，thinking.json 存刷新后仍在的推理块
+├── history.jsonl   # 可选，交互式输入历史（最多 500 条）
+└── sessions/       # 按工作区分组的 JSONL 会话
 ```
 
 配置目录可用 `MINIMALCODE_HOME` 或 `--home` 覆盖。
@@ -389,8 +363,35 @@ Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用�
 {
   "provider": "deepseek",
   "model": "deepseek-flash",
-  "thinking": "high",
+  "thinking": "max",
   "max_turns": 1000,
+  "web_tools": {
+    "enabled": true,
+    "provider": "auto",
+    "providers": {
+      "deepseek": {
+        "enabled": true,
+        "kind": "deepseek",
+        "base_url": "https://api.deepseek.com/v1/tools",
+        "search_path": "search",
+        "fetch_path": "fetch",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 50,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "tavily": {
+        "enabled": true,
+        "kind": "tavily",
+        "base_url": "https://api.tavily.com",
+        "api_key_env": "TAVILY_API_KEY"
+      }
+    }
+  },
   "providers": {
     "deepseek": {
       "protocol": "openai_responses",
@@ -403,21 +404,8 @@ Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用�
       "send_reasoning_effort": true,
       "headers": {},
       "extra_body": {},
-      "web_tools": {
-        "enabled": true,
-        "base_url": "https://api.deepseek.com/v1/tools",
-        "search_path": "search",
-        "fetch_path": "fetch",
-        "timeout_seconds": 60,
-        "default_count": 10,
-        "max_count": 50,
-        "max_content_chars": 120000,
-        "default_need_content": false,
-        "min_rerank_score": 0,
-        "headers": {}
-      },
       "server_tools": {
-        "enabled": false,
+        "enabled": true,
         "web_search": true,
         "read_url": true
       }
@@ -426,17 +414,18 @@ Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用�
 }
 ```
 
-- `web_tools` 是默认联网路径，也是 Agent 的正确入口：本进程调用 DeepSeek 的独立 Search/Fetch API，`web_search` / `web_fetch` 作为普通函数工具参与工具循环。它按成功请求计费；预设默认启用，并在 provider 自己的 Key 或 `feature_source()` 找到的 DeepSeek Key 上执行。
-- `server_tools` 是显式选择的 Chatbot 路径（仅 `api.deepseek.com`）：`enabled` 打开服务端工具，`web_search` / `read_url` 分别控制 `deepseek_web_search` 与 `deepseek_read_url`。只要 `web_tools.enabled: true`，服务端工具就留空；要使用它，请把 `web_tools.enabled` 设为 `false` 再打开 `server_tools.enabled`。
-- `protocol` 取 `openai_chat`、`openai_responses`、`anthropic_messages` 或 `deepseek_web`（网页版对话接口，见 [docs/configuration.md](docs/configuration.md#built-in-provider-presets)）。
+- 顶层 `web_tools` 像模型选择一样工作：`provider` 取 `"auto"` 或 `providers` 里的某个厂商名。厂商块用 `kind` 选择适配器（`deepseek`、`tavily`、`brave`、`serper`、`exa`、`bocha`、`jina`、`searxng`，或 `generic` 并填写 `search_path` / `fetch_path`），各自带 `api_key` / `api_key_env`、`base_url`、条数与字符上限。`auto` 在有 DeepSeek 配置且能拿到 Key 时优先 DeepSeek，否则选择已配置且有 Key 的其它厂商。
+- DeepSeek 聊天接入点（`api.deepseek.com`）使用 DeepSeek 联网厂商时，自动声明服务端免费工具 `deepseek_web_search` / `deepseek_read_url`，本进程不再调用付费 Search/Fetch API。`server_tools.web_search` / `read_url` 可分别关闭其中一个。
+- 其它聊天接入点使用 DeepSeek 联网厂商时，本地 `web_search` / `web_fetch` 调用独立 Search/Fetch API，按成功请求计费；使用 Tavily / Brave / Serper / Exa / Bocha / Jina / SearXNG 等适配器时走对应厂商的接口。
+- `protocol` 取 `openai_chat`、`openai_responses` 或 `anthropic_messages`。
 - 密钥优先用 `api_key_env` 指向环境变量；直接写 `api_key` 也支持，但要注意文件权限。密钥不会由 `init` 写入配置。
 - 任意字符串值支持 `${VAR}` 环境变量占位符，未解析时会明确报出变量名，而不是把占位符发给供应商。
 - `include_usage` 仅在服务端接受 `stream_options` 时开启（仅 Chat 使用）；`send_reasoning_effort` 仅在供应商支持时开启。Responses 模式下的 `thinking` 只有配合 `send_reasoning_effort: true` 才会作为 `reasoning.effort` 发送；`none` 会发送 `reasoning.effort: "none"`，Chat 模式则发送 `thinking: {"type": "disabled"}` 关闭思考。Anthropic 模式同样由 `send_reasoning_effort` 控制是否发送 `thinking`。
-- 供应商可以自带默认推理强度：`providers.<名称>.thinking` 取 `EFFORT_LEVELS` 之一（`ninfer` 预设为 `xhigh`）。优先级是 `--thinking` / `/effort` → `providers.<名称>.thinking` → 顶层 `thinking`，所以显式参数永远优先，没写这个键的供应商继续用全局值。
+- 供应商可以自带默认推理强度：`providers.<名称>.thinking` 取 `EFFORT_LEVELS` 之一（`ninfer` / `llama` / `basalt` 预设为 `xhigh`）。优先级是 `--thinking` / `/effort` → `providers.<名称>.thinking` → 顶层 `thinking`，所以显式参数永远优先，没写这个键的供应商继续用全局值。
 - `max_tokens` 仅 Anthropic Messages 使用，默认 `8192`。官方 Anthropic API 要求该字段；`thinking` 的 `budget_tokens` 会按 `thinking` 等级映射，并保证小于 `max_tokens`。
 - `prompt_cache: true` 只对 Anthropic Messages 生效：给 system 提示与工具定义打一个 `cache_control` 缓存断点，长工具循环里这段静态前缀按缓存读取计费。默认关闭，因为部分兼容端点不接受该字段。
 - 其他兼容供应商沿用同一结构，替换 `base_url`、模型和密钥环境变量即可；不想手写 JSON 时用[自定义接入点](#自定义接入点)。
-- 代理：供应商、`web_tools`、`vision` 默认沿用环境变量与系统代理设置。`base_url` 指向环回地址（`127.0.0.1`、`::1`、`localhost`）时自动忽略代理，否则本机运行的 Ollama、vLLM 或测试服务器会被 Clash 之类的代理劫走；需要强制时可在对应配置块里写 `"trust_env": true|false`。显式传入自建 transport 时默认不读环境代理，避免代理映射覆盖注入的连接。
+- 代理：供应商、顶层 `web_tools`、`vision` 默认沿用环境变量与系统代理设置。`base_url` 指向环回地址（`127.0.0.1`、`::1`、`localhost`）时自动忽略代理，否则本机运行的 Ollama、vLLM 或测试服务器会被 Clash 之类的代理劫走；需要强制时可在对应配置块里写 `"trust_env": true|false`。显式传入自建 transport 时默认不读环境代理，避免代理映射覆盖注入的连接。
 
 ### 同时使用多家 API
 
@@ -448,10 +437,10 @@ Computer Use 只交给父 Agent；`subagent` 子进程即使继承到已启用�
 | 文档附件（Files API 的 `file_id`） | 聊天接入点 | 是 |
 | 内容安全（`safety_check`）、会话标题（`title`） | 聊天接入点 | 是 |
 | `ocr`、`transcribe`、`speech` | 任一可用的 DeepSeek 接入点 | 否 |
-| 独立 Search/Fetch API（`web_tools`） | 任一可用的 DeepSeek 接入点 | 否 |
+| 顶层 `web_tools` 的厂商适配器 | 配置的搜索厂商 | 否（DeepSeek 适配器按次计费；DeepSeek 聊天用服务端免费工具） |
 | `read_image` | 当前聊天接入点的 `vision` | 否（跟随聊天接入点） |
 
-选择顺序：当前接入点（它本身就是 DeepSeek API 时）→ `deepseek` → `deepseek-anthropic` → 其它供应商名（按字母序）。`${VAR}` 未展开、或声明了 `require_api_key` 却拿不到 Key 的块会被跳过，而不是让启动失败或给出一个必然 401 的按钮。
+媒体工具（`ocr` / `transcribe` / `speech`）的来源选择顺序：当前接入点（它本身就是 DeepSeek API 时）→ `deepseek` → `deepseek-anthropic` → 其它供应商名（按字母序）。`${VAR}` 未展开、或声明了 `require_api_key` 却拿不到 Key 的块会被跳过，而不是让启动失败或给出一个必然 401 的工具。
 
 最常见的用法是拿 OpenAI / Ollama 当聊天、DeepSeek 只负责 OCR 与语音，这时不需要额外配置，只要那个 `deepseek` 块能拿到 `DEEPSEEK_API_KEY`：
 
@@ -462,9 +451,9 @@ $env:OPENAI_API_KEY = "your-openai-key"
 minimalcode --provider openai -m <model-id>     # 或交互里 /model openai/<model-id>
 ```
 
-切过去之后 `ocr`、`transcribe`、`speech` 与 `web_search` / `web_fetch` 仍在工具列表里，附件与「内容安全」开关会隐藏并说明原因。联网搜索由任一可用的 DeepSeek 预设通过 `web_tools` 执行，与聊天走哪家无关；它按成功请求计费。
+切过去之后 `ocr`、`transcribe`、`speech` 仍在工具列表里，文档附件则不再可用。联网工具由顶层 `web_tools` 决定：联网厂商是 DeepSeek 时，本地 `web_search` / `web_fetch` 走按成功请求计费的独立 API；选择 Tavily 等其它厂商则走对应接口。
 
-怎么确认生效：CLI 里 `/status` 的 `tools` 列出 `ocr` / `transcribe` / `speech` 就说明借到了；网页端 `GET /api/state` 的 `deepseek` 字段中，`available` 表示存在可用的 DeepSeek 接入点，`active` 表示当前聊天就在它上面，`provider` 指出实际执行的是哪个块。
+怎么确认生效：CLI 里 `/status` 的 `tools` 列出 `ocr` / `transcribe` / `speech` 就说明借到了。
 
 两个边界：这套混用需要 1.10.0（1.9.0 及以前切换供应商会把媒体工具一起丢掉）；`subagent` 子代理继承父进程的同一个供应商与模型，不会自己换一家。
 
@@ -491,12 +480,11 @@ minimalcode config add-provider my-gateway `
 }
 ```
 
-- `--protocol` 默认 `openai_chat`，可选 `openai_responses`、`anthropic_messages`、`deepseek_web`；`--model` 同时写进顶层 `model`。
+- `--protocol` 默认 `openai_chat`，可选 `openai_responses`、`anthropic_messages`；`--model` 同时写进顶层 `model`。
 - 名称按 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` 校验，重名直接报错——内置预设不会被覆盖，其余键也不会被改动。
-- `--api-key-env` 与 `--api-key` 二选一；网页端保存远程接入点时要求填 Key，`127.0.0.1` / `localhost` 这类本地服务可以留空，会写入 `require_api_key: false`。
-- 定义好之后用 `--provider my-gateway`、`/model my-gateway/<模型>` 或网页端的厂家下拉框切换。
-
-网页端在「设置 → 模型设置 → API 厂家」下拉到最底部选「自定义 API…」，填名称、接入地址、格式、模型与 Key，保存前由服务端校验（`POST /api/settings` 的 `custom` / `name` / `base_url` 字段）。保存成功后会立即切换过去，无需重启。
+- `--api-key-env` 与 `--api-key` 二选一；不需要密钥的本地端点可在 `settings.json` 里手写 `require_api_key: false`。
+- `--context-window N` 可单独固定窗口；与 `--model` 同用时写入 `context_window_auto: false` 和 `context_window_model`。省略该选项时，已知模型家族会自动推导 `context_window` 并标记 `context_window_auto: true`。
+- 定义好之后用 `--provider my-gateway` 或 `/model my-gateway/<模型>` 切换。
 
 ### 内置供应商预设
 
@@ -514,7 +502,6 @@ minimalcode config add-provider my-gateway `
 |---|---|---|
 | `deepseek` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1`（Responses） |
 | `deepseek-anthropic` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/anthropic`（Anthropic Messages） |
-| `deepseek-web` | `DEEPSEEK_WEB_TOKEN` | `https://chat.deepseek.com`（`deepseek_web` 协议，网页版对话，需可选 wasm） |
 | `openai` | `OPENAI_API_KEY` | `https://api.openai.com/v1`（Responses） |
 | `anthropic` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com/v1`（Anthropic Messages） |
 | `google` | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` |
@@ -551,12 +538,13 @@ minimalcode config add-provider my-gateway `
 | `vllm` | 无需密钥 | `http://localhost:8000/v1` |
 | `ninfer` | 无需密钥 | `http://localhost:8080/v1`（默认窗口 262144，`thinking: xhigh`） |
 | `llama` | 无需密钥 | `http://localhost:8080/v1`（llama.cpp Responses，默认窗口 262144，`thinking: xhigh`） |
+| `basalt` | 无需密钥 | `http://localhost:8080/v1`（Responses，默认窗口 524288，`thinking: xhigh`，内置 `vision`） |
 
-本地服务默认免密钥（`require_api_key: false`），`base_url` 指向环回地址时自动忽略系统代理。`ninfer` 与 `llama` 预设还固定了 `context_window: 262144` 与 `thinking: xhigh`；`ninfer` 使用 Chat Completions，`llama` 使用 llama.cpp 的 `/v1/responses`。这是该接入点的默认推理强度，`--thinking` 和交互里的 `/effort` 仍然优先，其它供应商继续用全局 `thinking`（默认 `high`）。
+本地服务默认免密钥（`require_api_key: false`），`base_url` 指向环回地址时自动忽略系统代理。`ninfer`、`llama` 与 `basalt` 预设还固定了 `thinking: xhigh`；`ninfer` 使用 Chat Completions，`llama` 使用 llama.cpp 的 `/v1/responses`，`basalt` 使用 Responses 并自带 `vision`（`Qwen4-35B-A3B-Basalt`）。这是该接入点的默认推理强度，`--thinking` 和交互里的 `/effort` 仍然优先，其它供应商继续用全局 `thinking`（默认 `max`）。
 
-预设只固定端点和密钥变量名，`context_window` 保持一个保守值（`ollama` / `lmstudio` / `vllm` 为 `32768`，`ninfer` / `llama` 按 262144，其余按各家公开的主推窗口填写），换到更大或更小的模型时按需在 `settings.json` 里调整。区域或套餐端点不同时（例如 MiniMax 国内站 `https://api.minimax.cn/v1`、StepFun 国际站 `https://api.stepfun.ai/v1`、火山方舟 `step_plan` 端点），覆盖 `base_url` 即可；Cohere 的兼容端点不接受 `stream_options`，所以预设里 `include_usage` 为 `false`。
+预设只固定端点和密钥变量名，`context_window` 保持一个保守值（`ollama` / `lmstudio` / `vllm` 为 `32768`，`ninfer` / `llama` 按 262144，`basalt` 按 524288，其余按各家公开的主推窗口填写），换到更大或更小的模型时按需在 `settings.json` 里调整。区域或套餐端点不同时（例如 MiniMax 国内站 `https://api.minimax.cn/v1`、StepFun 国际站 `https://api.stepfun.ai/v1`、火山方舟 `step_plan` 端点），覆盖 `base_url` 即可；Cohere 的兼容端点不接受 `stream_options`，所以预设里 `include_usage` 为 `false`。
 
-`/model` 切换的是当前会话，不会修改 `settings.json`；要改默认值仍用 `minimalcode config set-provider` / `set-model`。切换后子代理也会继承新的供应商和模型。新供应商如果没有配置 `web_tools` / `vision`，对应的 `web_search`、`web_fetch`、`read_image` 工具会从工具列表中移除，切回带这些配置的供应商后恢复；OCR、`transcribe`、`speech` 不同，它们由任一可用的 DeepSeek 接入点提供，切换聊天供应商时不会消失。
+`/model` 切换的是当前会话，不会修改 `settings.json`；要改默认值仍用 `minimalcode config set-provider` / `set-model`。切换后子代理也会继承新的供应商和模型。联网工具由顶层 `web_tools` 独立决定：切到非 DeepSeek 聊天时，DeepSeek 联网厂商从免费服务端工具变为按次计费的本地适配器，或改用配置的其它搜索厂商；`vision` 跟随聊天接入点，没有配置的供应商会移除 `read_image`。OCR、`transcribe`、`speech` 不同，它们由任一可用的 DeepSeek 接入点提供，切换聊天供应商时不会消失。
 
 Anthropic Messages 模式可以直接接入 DeepSeek 的 Anthropic 兼容端点，内置预设 `deepseek-anthropic`：
 
@@ -610,7 +598,7 @@ minimalcode --anthropic-env
 | `ANTHROPIC_CONTEXT_WINDOW` | 覆盖上下文窗口（MinimalCode 扩展项） |
 | `ANTHROPIC_MAX_TOKENS` | 覆盖输出上限，默认 `8192`（MinimalCode 扩展项） |
 
-模型名里的 `[1m]` / `[200k]` 这类 Claude Code 后缀只用于选择上下文窗口，发送请求前会被去掉（`deepseek-flash[1m]` → `deepseek-flash`，窗口 1000000）；不带后缀时默认按 Anthropic 标准的 200000。`--anthropic-env` 不读取配置文件里的 `web_tools` / `vision`，因此这次运行没有 `web_search`、`web_fetch` 和 `read_image` 工具；需要这些工具时仍用 `--provider deepseek-anthropic`。
+模型名里的 `[1m]` / `[200k]` 这类 Claude Code 后缀只用于选择上下文窗口，发送请求前会被去掉（`deepseek-flash[1m]` → `deepseek-flash`，窗口 1000000）；不带后缀时默认按 Anthropic 标准的 200000。`--anthropic-env` 不读取配置文件的 `vision` 块，所以这次运行没有 `read_image`；顶层 `web_tools` 独立于聊天供应商，按当前接入点决定免费服务端搜索或本地适配器。
 
 沙箱执行层默认关闭（默认 `--no-sandbox`），需要时用 `--sandbox` 或把 `enabled` 设为 `true` 开启；开启后默认只允许工作区、默认禁网：
 
@@ -660,10 +648,10 @@ minimalcode --anthropic-env
 - `sandbox` 不清理子进程环境变量，`shell` 仍能看到当前用户的凭据环境变量；不要在不信任的仓库中运行不可信命令。
 - 网络策略 `deny` / `allowlist` 只检查命令位置上的可执行文件名与少量已知联网子命令（`pip install`、`git clone`、`npm install` 等）。因此 `rg curl`、`git log --grep=curl` 这类把网络命令名当参数或搜索词的命令会被放行，引号内的 `|` / `;` 也不会被拆成多条命令（`rg 'nc|netcat'` 同样放行）；而 `echo x | curl ...`、`pwsh -Command "iwr ..."`、`sudo wget ...`、`busybox wget ...`、`sh -c "sudo curl ..."` 仍会被拒绝。它不是网络防火墙。
 - `AGENTS.md` / `CLAUDE.md` / `SYSTEM.md` 会进入系统提示词，并在每次运行开始前重新读取（文件不存在则跳过）。解析后的文件必须仍位于声明它的目录中，指向目录外的符号链接会被忽略，避免把工作区外文件带进模型上下文。`/summary` 写入 `AGENTS.md` 的路径同样经过这层校验。
-- `web_fetch` 默认由本进程请求 `web_tools.base_url`；关闭 `web_tools` 并启用 `server_tools` 后才改为 provider 服务端抓取。该地址及其凭据属于可信配置，不要指向不可信或能访问敏感内网的服务。
+- 交互式输入历史保存在 `<home>/history.jsonl`，内容就是提交过的提示词（包括 `/` 命令和粘贴的多行文本）。它不属于会话记录，最多保留 500 条、每条 20000 字符；不需要时可在退出后删除，文件损坏、缺失或不可写都不会阻塞输入或改变会话。
+- `web_fetch` 由顶层 `web_tools` 选择厂商：DeepSeek 聊天 + DeepSeek 厂商走服务端 `deepseek_read_url`，其它情况请求所选厂商的配置端点或直连目标页面。配置的端点及其凭据属于可信配置，不要指向不可信或能访问敏感内网的服务。
 - `read_image` 同样受工作区限制，图片以 base64 data URL 内联发送，受 `max_image_bytes` 约束。请求由 MinimalCode 直接发往 `vision.base_url`（未设置时回退到供应商的 `base_url`），与主协议无关，因此该端点及其凭据属于可信配置。
 - `computer` 能直接操作系统 GUI，属于高风险显式开关。它只在用户开启 `computer_use.enabled` 后出现，不能绕过 `tools.allow` 或 `--read-only`；终端、文件资源管理器、安全、密码管理器和登录界面被硬性排除，动作后的截图和 UIA 树必须重新获取。模型仍可能误点应用内的普通按钮，所以不要在不信任的会话里开启。
-- 网页界面默认只绑定 `127.0.0.1`，并校验 `Host` / `Origin` 的主机名与端口。绑定非回环地址时会自动启用 API 令牌；整个页面能在工作区里执行工具，所以不要把 `--web-host 0.0.0.0` 暴露到不受信任的网络，也不要让反向代理改写 `Host` / `Origin` 或记录带令牌的启动日志。
 
 ## 桌宠集成（Clawd on Desk）
 
@@ -730,11 +718,11 @@ minimalcode/
 │   ├── responses.py #   Responses 载荷、事件流与解析
 │   ├── anthropic.py #   Anthropic Messages 载荷、流与解析
 │   ├── anthropic_env.py # Claude Code 风格 `ANTHROPIC_*` 环境变量（--anthropic-env）
-│   ├── deepseek_web.py  # DeepSeek 网页版载荷、proof of work、文本工具协议
 │   ├── transport.py #   HTTP 请求建立与连接重试
 │   ├── common.py    #   usage / 内容 / 参数归一化
 │   ├── server_tools.py  # 服务端联网块的解析、展示归一与 read_link 回传
 │   ├── types.py     #   ToolCall、ProviderReply
+│   ├── catalog.py   #   模型家族识别、上下文窗口与有界远端元数据查询
 │   └── factory.py   #   create_provider
 ├── tools/           # 工作区工具
 │   ├── runtime.py       #   共享状态与工具分派
@@ -771,20 +759,14 @@ minimalcode/
 │   ├── sanitize.py  #   终端控制序列清理
 │   ├── color.py     #   ANSI 能力探测
 │   └── palette.py   #   深色/浅色调色板
-├── webui/           # 本地网页界面
-│   ├── runtime.py   #   WebRuntime：设置写入、自定义接入点、工作区切换、会话、单轮流式回合
-│   ├── server.py    #   ThreadingHTTPServer 路由、Host/Origin 校验、SSE 分帧
-│   ├── library.py   #   文件夹与对话的归属（<home>/webui/folders.json）
-│   ├── thinking.py  #   刷新后仍在的推理块（<home>/webui/thinking.json）
-│   └── assets/      #   index.html / app.css / app.js（随 wheel 安装，无构建步骤）
 ├── shell.py         # shell 探测与子进程执行
-├── terminal_input.py # 交互式多行输入、可视换行与跨行退格
+├── terminal_input.py # 交互式多行输入、持久历史、命令补全、编辑键与跨行退格
 ├── httpclient.py    # HTTP 客户端构造、代理策略与连接重试
 ├── prompt.py        # 系统提示词与 AGENTS.md 发现
 ├── session.py       # JSONL 会话存储与检索
 ├── config.py        # 配置合并、校验、脱敏、原子写入、接入点命名规则
-├── deepseek.py      # DeepSeek 能力集、Agent/Chatbot 联网路由、feature_source() 与准入判定
-├── web.py           # Agent 默认使用的独立 Search/Fetch API 客户端
+├── deepseek.py      # DeepSeek 能力集、feature_source()、服务端联网声明与准入判定
+├── web.py           # 顶层 web_tools 路由与 DeepSeek/Tavily/Brave/Serper/Exa/Bocha/Jina/SearXNG/generic 适配器
 ├── media.py         # 供应商 OCR / 语音识别 / 语音合成 / 文件解析客户端
 ├── vision.py        # 供应商视觉客户端
 ├── reminder.py      # latest_reminder 的内容（日期、星期、平台、语言）
@@ -795,7 +777,7 @@ minimalcode/
 └── defaults.json    # 内置默认配置
 ```
 
-五个包的 `__all__` 是唯一公开接口（`tools`、`sandbox`、`provider`、`highlight`、`webui`）。0.7.0 起不再为拆分前的模块级名字提供回退；私有 helper 从定义它的子模块导入，详见 [docs/compatibility.md](docs/compatibility.md)。
+四个包的 `__all__` 是唯一公开接口（`tools`、`sandbox`、`provider`、`highlight`）。0.7.0 起不再为拆分前的模块级名字提供回退；私有 helper 从定义它的子模块导入，详见 [docs/compatibility.md](docs/compatibility.md)。
 
 请求链路：CLI → 配置与 shell 探测 → 会话加载/创建 → 供应商流式请求 → 工具调用与执行 → 结果追加到 JSONL → 下一轮模型请求 → 最终文本或 JSON。每次运行只有一个常驻主进程和一个复用的 HTTP 连接池，没有守护进程、嵌入式数据库或后台服务（`shell` 工具会按需启动子进程）。更多细节见 [docs/architecture.md](docs/architecture.md)。
 
@@ -814,16 +796,17 @@ minimalcode/
 
 | 版本 | 升级时留意 |
 |---|---|
+| Unreleased | 移除 `--web` 网页界面与 `deepseek_web` 协议；`web_tools` 移到顶层并按厂商配置，DeepSeek 聊天 + DeepSeek 搜索自动用服务端免费工具，其它聊天用 DeepSeek 搜索按次计费；新增 `llama` / `basalt` 本地预设，顶层 `thinking` 默认改为 `max`；交互输入新增持久历史与补全；Computer Use 新增 `wait` 与按元素滚动。 |
 | 1.13.0 | 默认提示词改为纯执行契约；Computer Use 动作刷新默认不截图，`settle_ms` 默认改为 80 ms，并新增 `move` 与 `screenshot`。显式写出的旧配置继续生效。 |
 | 1.12.0 | 新增默认关闭的 Windows `computer` 工具；只有显式开启 `computer_use.enabled` 才会出现。现有配置与会话无需迁移。 |
-| 1.11.3 | 纯可靠性修复：网页输入框的修饰键、坏 JSON / 坏会话的容错、网页端切换失败回滚。直接升级。 |
+| 1.11.3 | 纯可靠性修复：坏 JSON / 坏会话的容错与运行时切换失败回滚。直接升级。 |
 | 1.11.2 | 修复 1.11.1 的多行输入回归：`Ctrl+Enter` 与多行粘贴恢复，普通 `Enter` 仍然提交。 |
-| 1.11.1 | DeepSeek 预设重新启用 `web_tools`、把 `server_tools.enabled` 设为 `false`；两者都开时以 `web_tools` 为准（按成功请求计费）。省略 `--sandbox` / `--no-sandbox` 时不再覆盖 `sandbox.enabled`。 |
+| 1.11.1 | DeepSeek 预设恢复联网路径；省略 `--sandbox` / `--no-sandbox` 时不再覆盖 `sandbox.enabled`。 |
 | 1.11.0 | 新增 `providers.<名称>.thinking` 与免密钥 `ninfer` 预设；只有写了该键的供应商会改变默认推理强度。 |
-| 1.10.1 | 预设移除按次计费的 `web_tools` 块（1.11.1 又恢复）；残留的 `enabled: false` 块保持静默，不会产生请求或费用。 |
+| 1.10.1 | 预设调整联网路径；残留的旧 `providers.<name>.web_tools` 块仍被兼容读取。 |
 | 1.10.0 | DeepSeek 的 HTTP 能力可以来自另一个接入点；Chat 工具消息回传 `reasoning_content`；切换供应商不再丢 OCR / 语音 / 联网工具。 |
-| 1.9.0 | 联网默认路径改为服务端 `server_tools`；显式写过 `web_tools.enabled: true` 的配置行为不变，但那是按次计费的路径。 |
-| 1.8.0 | 新增 `--web` 网页界面与 `webui` 包；不加该参数时终端行为完全不变。 |
+| 1.9.0 | 联网默认路径改为服务端 `server_tools`；旧版 provider 级 `web_tools` 块仍被兼容读取。 |
+| 1.8.0 | 该版本曾新增本地网页界面；Unreleased 已整块移除，当前只保留终端界面。 |
 | 1.7.0 | 新增 `ocr` / `transcribe` / `speech` 与会话标题；白名单模式下需要自己把新工具名加进 `tools.allow`。 |
 | 1.6.0 | 新增 `mcp.servers`；没有 `mcp` 块时不启动任何进程或线程。 |
 | ≤ 1.5.4 | 逐版本都是新增能力或缺陷修复，不需要改动配置。 |

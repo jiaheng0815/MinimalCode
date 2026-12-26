@@ -442,24 +442,30 @@ class WebToolTests(unittest.TestCase):
         self.assertTrue(result["truncated"])
         self.assertLessEqual(len(result["content"]), 100 + len("\n<content truncated>"))
 
-    def test_default_deepseek_web_settings_are_explicit(self) -> None:
+    def test_default_web_tools_config_is_top_level_and_multi_vendor(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             settings = load_settings(Path(temp) / ".MinimalCode")
-        _, provider = settings.provider_config("deepseek")
-        # MinimalCode sends client-side function tools, so it uses DeepSeek's
-        # standalone Search/Fetch APIs rather than the conversation-only server
-        # tools. The complete block has to be present for the client to start.
-        self.assertTrue(provider["web_tools"]["enabled"])
-        self.assertEqual(
-            provider["web_tools"]["base_url"],
-            "https://api.deepseek.com/v1/tools",
-        )
-        self.assertEqual(provider["web_tools"]["search_path"], "search")
-        self.assertEqual(provider["web_tools"]["fetch_path"], "fetch")
-        server = provider["server_tools"]
-        self.assertFalse(server["enabled"])
-        self.assertTrue(server["web_search"])
-        self.assertTrue(server["read_url"])
+        root = settings.data["web_tools"]
+        self.assertTrue(root["enabled"])
+        self.assertEqual(root["provider"], "auto")
+        vendors = root["providers"]
+        for name in (
+            "deepseek",
+            "tavily",
+            "brave",
+            "serper",
+            "exa",
+            "bocha",
+            "jina",
+            "searxng",
+        ):
+            self.assertIn(name, vendors)
+        deepseek = vendors["deepseek"]
+        self.assertTrue(deepseek["enabled"])
+        self.assertEqual(deepseek["kind"], "deepseek")
+        self.assertEqual(deepseek["base_url"], "https://api.deepseek.com/v1/tools")
+        self.assertEqual(deepseek["api_key_env"], "DEEPSEEK_API_KEY")
+        self.assertNotIn("web_tools", settings.data["providers"]["deepseek"])
 
     def test_local_schemas_step_aside_for_the_server_side_tools(self) -> None:
         client = ProviderWebClient("custom", _web_config())

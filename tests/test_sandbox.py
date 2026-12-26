@@ -597,6 +597,20 @@ class ExecutionBaselineTests(SandboxTestBase):
         self.assertIsNotNone(temp_dir)
         self.assertFalse(Path(temp_dir).exists())
 
+    def test_runner_rejects_every_non_finite_timeout(self) -> None:
+        runner = self._tools().sandbox
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(timeout=value):
+                result = runner.run_argv(
+                    [sys.executable, "-c", "print('must not run')"],
+                    shell_label="test",
+                    cwd=self.workspace,
+                    timeout=value,
+                    max_output_chars=100,
+                )
+                self.assertEqual(result["status"], "error")
+                self.assertIn("timeout", str(result["message"]))
+
     def test_output_is_capped_by_sandbox_policy(self) -> None:
         tools = self._tools(max_output_chars=200)
         result = tools.shell(self._python_command("print('x' * 5000)"))

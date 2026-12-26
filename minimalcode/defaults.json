@@ -1,7 +1,7 @@
 {
-  "provider": "basalt",
-  "model": "Qwen4-35B-A3B-Basalt",
-  "thinking": "xhigh",
+  "provider": "deepseek",
+  "model": "deepseek-flash",
+  "thinking": "max",
   "max_turns": 1000,
   "session": {
     "save": true
@@ -81,6 +81,122 @@
       "timeout_seconds": 1.0
     }
   },
+  "web_tools": {
+    "enabled": true,
+    "provider": "auto",
+    "providers": {
+      "deepseek": {
+        "enabled": true,
+        "kind": "deepseek",
+        "base_url": "https://api.deepseek.com/v1/tools",
+        "search_path": "search",
+        "fetch_path": "fetch",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 50,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "tavily": {
+        "enabled": true,
+        "kind": "tavily",
+        "base_url": "https://api.tavily.com",
+        "api_key_env": "TAVILY_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 20,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "brave": {
+        "enabled": true,
+        "kind": "brave",
+        "base_url": "https://api.search.brave.com/res/v1",
+        "api_key_env": "BRAVE_SEARCH_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 20,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "serper": {
+        "enabled": true,
+        "kind": "serper",
+        "base_url": "https://google.serper.dev",
+        "fetch_base_url": "https://scrape.serper.dev",
+        "api_key_env": "SERPER_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 20,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "exa": {
+        "enabled": true,
+        "kind": "exa",
+        "base_url": "https://api.exa.ai",
+        "api_key_env": "EXA_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 20,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "bocha": {
+        "enabled": true,
+        "kind": "bocha",
+        "base_url": "https://api.bochaai.com/v1",
+        "search_path": "web-search",
+        "api_key_env": "BOCHA_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 20,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "jina": {
+        "enabled": true,
+        "kind": "jina",
+        "base_url": "https://s.jina.ai",
+        "fetch_base_url": "https://r.jina.ai",
+        "api_key_env": "JINA_API_KEY",
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 20,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      },
+      "searxng": {
+        "enabled": false,
+        "kind": "searxng",
+        "base_url": "http://localhost:8080",
+        "search_path": "search",
+        "require_api_key": false,
+        "timeout_seconds": 60,
+        "default_count": 10,
+        "max_count": 20,
+        "max_content_chars": 120000,
+        "default_need_content": false,
+        "min_rerank_score": 0,
+        "headers": {}
+      }
+    }
+  },
   "providers": {
     "deepseek": {
       "protocol": "openai_responses",
@@ -93,21 +209,8 @@
       "send_reasoning_effort": true,
       "headers": {},
       "extra_body": {},
-      "web_tools": {
-        "enabled": true,
-        "base_url": "https://api.deepseek.com/v1/tools",
-        "search_path": "search",
-        "fetch_path": "fetch",
-        "timeout_seconds": 60,
-        "default_count": 10,
-        "max_count": 50,
-        "max_content_chars": 120000,
-        "default_need_content": false,
-        "min_rerank_score": 0,
-        "headers": {}
-      },
       "server_tools": {
-        "enabled": false,
+        "enabled": true,
         "web_search": true,
         "read_url": true
       },
@@ -158,19 +261,6 @@
       "max_tokens": 8192,
       "headers": {},
       "extra_body": {},
-      "web_tools": {
-        "enabled": true,
-        "base_url": "https://api.deepseek.com/v1/tools",
-        "search_path": "search",
-        "fetch_path": "fetch",
-        "timeout_seconds": 60,
-        "default_count": 10,
-        "max_count": 50,
-        "max_content_chars": 120000,
-        "default_need_content": false,
-        "min_rerank_score": 0,
-        "headers": {}
-      },
       "media": {
         "enabled": true,
         "base_url": "https://api.deepseek.com",
@@ -189,7 +279,7 @@
         "headers": {}
       },
       "server_tools": {
-        "enabled": false,
+        "enabled": true,
         "web_search": true,
         "read_url": true
       },
@@ -200,25 +290,6 @@
         "level": "low"
       },
       "latest_reminder": true
-    },
-    "deepseek-web": {
-      "protocol": "deepseek_web",
-      "base_url": "https://chat.deepseek.com",
-      "api_key_env": "DEEPSEEK_WEB_TOKEN",
-      "model": "default",
-      "cookie_env": "DEEPSEEK_WEB_COOKIE",
-      "context_window": 262000,
-      "timeout_seconds": 300,
-      "stream": true,
-      "tool_mode": "text",
-      "model_type": "default",
-      "web_search": false,
-      "headers": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Origin": "https://chat.deepseek.com",
-        "Referer": "https://chat.deepseek.com/"
-      },
-      "extra_body": {}
     },
     "openai": {
       "protocol": "openai_responses",
@@ -627,7 +698,17 @@
       "stream": true,
       "include_usage": false,
       "headers": {},
-      "extra_body": {}
+      "extra_body": {},
+      "vision": {
+        "enabled": true,
+        "base_url": "http://localhost:8080/v1",
+        "model": "Qwen4-35B-A3B-Basalt",
+        "timeout_seconds": 120,
+        "max_image_bytes": 33554432,
+        "max_chars": 8000,
+        "detail": "auto",
+        "headers": {}
+      }
     }
   }
 }

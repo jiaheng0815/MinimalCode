@@ -1026,6 +1026,55 @@ class AgentTests(unittest.TestCase):
             self.assertLess(result.tokens_per_second, 500.0)
             self.assertGreater(agent.status()["tokens_per_second"], 0.0)
 
+    def test_a_fast_stream_still_reports_a_speed(self) -> None:
+        class FastProvider(FakeProvider):
+            def stream_chat(
+                self, messages, *, tools=None, on_text=None, on_thinking=None
+            ):
+                if on_text:
+                    on_text("done")
+                return ProviderReply(
+                    content="done",
+                    tool_calls=[],
+                    finish_reason="stop",
+                    usage={
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            settings = load_settings(root / ".MinimalCode")
+            shell = detect_shell()
+            session = SessionStore(settings).create(
+                workspace, provider="fake", model="fake-model", save=False
+            )
+            agent = Agent(
+                settings=settings,
+                provider=FastProvider(),
+                session=session,
+                tool_runtime=ToolRuntime(settings, workspace, shell),
+                shell=shell,
+                quiet=True,
+                stream_output=False,
+            )
+
+            result = agent.run("how fast")
+
+            # Windows ``time.monotonic`` ticks at 15.625 ms, so a stream that
+            # finishes inside one tick would measure 0 s and report 0 tok/s
+            # unless the span comes from the fine-grained ``perf_counter``
+            # clock. A delta without any pause must still produce a rate.
+            self.assertGreater(result.tokens_per_second, 0.0)
+            self.assertEqual(
+                result.tokens_per_second,
+                agent._stream_tokens / agent._stream_seconds,
+            )
+
     def test_tokens_per_second_is_zero_without_streaming(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

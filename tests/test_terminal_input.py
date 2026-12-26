@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import io
 import os
+import tempfile
 import unittest
 from contextlib import nullcontext, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
-from minimalcode.terminal_input import InputBuffer, _Keys, layout, read_message
+from minimalcode.terminal_input import (
+    InputBuffer,
+    InputHistory,
+    _Keys,
+    completion_candidates,
+    layout,
+    read_message,
+)
 
 
 class InputBufferTests(unittest.TestCase):
@@ -44,6 +53,92 @@ class InputBufferTests(unittest.TestCase):
 
         buffer.move_end()
         self.assertEqual(buffer.cursor, len("one\ntwo"))
+
+    def test_word_navigation_and_deletion_treat_unicode_words_as_one_unit(self) -> None:
+        buffer = InputBuffer("检查 alpha_beta 结果", cursor=len("检查 alpha_beta 结果"))
+
+        self.assertTrue(buffer.delete_word_backward())
+        self.assertEqual(buffer.text, "检查 alpha_beta ")
+        self.assertTrue(buffer.delete_word_backward())
+        self.assertEqual(buffer.text, "检查 ")
+        self.assertTrue(buffer.delete_word_backward())
+        self.assertEqual(buffer.text, "")
+        self.assertFalse(buffer.delete_word_backward())
+
+        buffer.text = "one two three"
+        buffer.cursor = 0
+        self.assertTrue(buffer.move_word_right())
+        self.assertEqual(buffer.cursor, len("one"))
+        self.assertTrue(buffer.delete_word_forward())
+        self.assertEqual(buffer.text, "one three")
+        self.assertEqual(buffer.cursor, len("one"))
+
+    def test_delete_and_line_kill_operations_keep_the_cursor_valid(self) -> None:
+        buffer = InputBuffer("one\ntwo", cursor=3)
+        self.assertTrue(buffer.delete())
+        self.assertEqual(buffer.text, "onetwo")
+        self.assertEqual(buffer.cursor, 3)
+
+        buffer = InputBuffer("keep drop\nnext", cursor=len("keep drop"))
+        self.assertTrue(buffer.kill_to_start())
+        self.assertEqual(buffer.text, "\nnext")
+        self.assertEqual(buffer.cursor, 0)
+
+        buffer = InputBuffer("keep\ndrop tail", cursor=len("keep\n"))
+        self.assertTrue(buffer.kill_to_end())
+        self.assertEqual(buffer.text, "keep\n")
+        self.assertEqual(buffer.cursor, len("keep\n"))
+
+    def test_up_and_down_move_between_logical_lines(self) -> None:
+        buffer = InputBuffer("long\nx\nlast", cursor=2)
+        self.assertTrue(buffer.move_down_line())
+        self.assertEqual(buffer.cursor, len("long\nx"))
+        self.assertTrue(buffer.move_down_line())
+        self.assertEqual(buffer.cursor, len("long\nx\nl"))
+        self.assertFalse(buffer.move_down_line())
+
+        buffer.cursor = len("long\nx\nla")
+        self.assertTrue(buffer.move_up_line())
+        self.assertEqual(buffer.cursor, len("long\nx"))
+        self.assertTrue(buffer.move_up_line())
+        self.assertEqual(buffer.cursor, len("l"))
+
+
+class HistoryTests(unittest.TestCase):
+    def test_history_persists_multiline_entries_and_deduplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "history.jsonl"
+            history = InputHistory(path, limit=3)
+
+            for value in ("first", "line one\nline two", "third"):
+                history.add(value)
+            history.add("first")
+
+            self.assertEqual(
+                history.entries,
+                ("line one\nline two", "third", "first"),
+            )
+            self.assertEqual(InputHistory(path, limit=3).entries, history.entries)
+            self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_history_ignores_corrupt_lines_and_oversized_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "history.jsonl"
+            path.write_text('"kept"\nnot-json\n{"object":true}\n', encoding="utf-8")
+            history = InputHistory(path, max_entry_chars=8)
+
+            history.add("too long for history")
+            history.add("fresh")
+
+            self.assertEqual(history.entries, ("kept", "fresh"))
+
+    def test_unwritable_history_never_breaks_input(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "history.jsonl"
+            directory.mkdir()
+            history = InputHistory(directory)
+            history.add("works in memory")
+            self.assertEqual(history.entries, ("works in memory",))
 
 
 class LayoutTests(unittest.TestCase):
@@ -85,6 +180,17 @@ class LayoutTests(unittest.TestCase):
 
         self.assertLessEqual(max(map(len, positioned.rows)), 1)
         self.assertLessEqual(positioned.cursor_column, 1)
+
+    def test_completion_candidates_are_sorted_and_only_match_the_first_token(
+        self,
+    ) -> None:
+        commands = ("/status", "/clear", "/compact", "/model")
+        self.assertEqual(
+            completion_candidates("/c", commands),
+            ("/clear", "/compact"),
+        )
+        self.assertEqual(completion_candidates("/model gpt", commands), ())
+        self.assertEqual(completion_candidates("/unknown", commands), ())
 
 
 class KeyReaderTests(unittest.TestCase):
@@ -197,8 +303,48 @@ class KeyReaderTests(unittest.TestCase):
         self.assertEqual(kind, "paste")
         self.assertEqual(value, "first\nsecond")
 
+    def test_common_line_editing_control_keys_become_semantic_actions(self) -> None:
+        expected = {
+            "\x01": "home",
+            "\x05": "end",
+            "\x0b": "kill-end",
+            "\x15": "kill-start",
+            "\x17": "delete-word",
+            "\t": "tab",
+        }
+        for char, action in expected.items():
+            with self.subTest(char=repr(char)):
+                keys = _Keys()
+                with patch.object(keys, "_read_char", return_value=char):
+                    self.assertEqual(keys.read(), ("key", action))
+
 
 class EditorLoopTests(unittest.TestCase):
+    def run_editor(
+        self,
+        events: list[tuple[str, str]],
+        *,
+        history: InputHistory | None = None,
+        commands: tuple[str, ...] = (),
+        columns: int = 80,
+    ) -> str:
+        with (
+            patch(
+                "minimalcode.terminal_input.os.get_terminal_size",
+                return_value=os.terminal_size((columns, 10)),
+            ),
+            patch(
+                "minimalcode.terminal_input._raw_terminal",
+                return_value=nullcontext(),
+            ),
+            patch(
+                "minimalcode.terminal_input._Keys.read",
+                side_effect=events,
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            return read_message(history=history, commands=commands)
+
     def test_ctrl_enter_and_plain_paste_keep_multiple_lines(self) -> None:
         events = [
             *[("text", char) for char in "first"],
@@ -206,22 +352,7 @@ class EditorLoopTests(unittest.TestCase):
             *[("text", char) for char in "second"],
             ("enter", ""),
         ]
-        with (
-            patch(
-                "minimalcode.terminal_input.os.get_terminal_size",
-                return_value=os.terminal_size((80, 10)),
-            ),
-            patch(
-                "minimalcode.terminal_input._raw_terminal",
-                return_value=nullcontext(),
-            ),
-            patch(
-                "minimalcode.terminal_input._Keys.read",
-                side_effect=events,
-            ),
-            redirect_stdout(io.StringIO()),
-        ):
-            self.assertEqual(read_message(), "first\nsecond")
+        self.assertEqual(self.run_editor(events), "first\nsecond")
 
     def test_backspace_walks_back_across_a_visual_wrap(self) -> None:
         events = [
@@ -229,22 +360,34 @@ class EditorLoopTests(unittest.TestCase):
             *[("backspace", "") for _ in range(4)],
             ("enter", ""),
         ]
-        with (
-            patch(
-                "minimalcode.terminal_input.os.get_terminal_size",
-                return_value=os.terminal_size((5, 10)),
-            ),
-            patch(
-                "minimalcode.terminal_input._raw_terminal",
-                return_value=nullcontext(),
-            ),
-            patch(
-                "minimalcode.terminal_input._Keys.read",
-                side_effect=events,
-            ),
-            redirect_stdout(io.StringIO()),
-        ):
-            self.assertEqual(read_message(), "abcd")
+        self.assertEqual(self.run_editor(events, columns=5), "abcd")
+
+    def test_history_arrows_recall_entries_and_restore_the_draft(self) -> None:
+        history = InputHistory()
+        history.add("older")
+        history.add("newest\nsecond line")
+        events = [
+            *[("text", char) for char in "draft"],
+            ("key", "up"),
+            ("key", "up"),
+            ("key", "down"),
+            ("key", "down"),
+            ("enter", ""),
+        ]
+        self.assertEqual(self.run_editor(events, history=history), "draft")
+
+    def test_tab_extends_a_prefix_then_cycles_command_matches(self) -> None:
+        commands = ("/clear", "/compact", "/status")
+        events = [
+            ("text", "/"),
+            ("key", "tab"),
+            ("key", "tab"),
+            ("key", "tab"),
+            ("enter", ""),
+        ]
+        # The first Tab shows the shared "/" prefix without choosing; the
+        # second selects /clear and the third advances to /compact.
+        self.assertEqual(self.run_editor(events, commands=commands), "/compact")
 
 
 if __name__ == "__main__":
