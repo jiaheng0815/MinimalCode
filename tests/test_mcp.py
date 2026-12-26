@@ -565,7 +565,10 @@ class StdioClientTests(MCPTestBase):
                 [call.kwargs["label"] for call in created.call_args_list],
                 ["ready"],
             )
-            self.assertEqual(created.call_args.kwargs["cwd"], self.workspace)
+            self.assertEqual(
+                Path(created.call_args.kwargs["cwd"]).resolve(),
+                self.workspace.resolve(),
+            )
             result = runtime.dispatch("mcp__ready__environ", {})
             self.assertEqual(
                 Path(result["content"].split("|")[2]).resolve(),
