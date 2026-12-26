@@ -64,4 +64,13 @@ jobs:
               assert not missing, sorted(missing)
               packaged = forbidden & names
               assert not packaged, sorted(packaged)
+              shipped = {
+                  name.rsplit("/", 1)[-1]
+                  for name in names
+                  if ".dist-info/licenses/" in name
+              }
+              expected = {"LICENSE", "NOTICE", "TERMS.md", "CLA.md"}
+              assert expected <= shipped, sorted(expected - shipped)
           PY
+      - run: python scripts/sbom.py --output sbom.cdx.json
+      - run: python -c "import json; d = json.load(open('sbom.cdx.json', encoding='utf-8')); assert d['bomFormat'] == 'CycloneDX' and d['specVersion'] == '1.5'; print(len(d['components']), 'components')"

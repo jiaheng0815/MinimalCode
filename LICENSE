@@ -9,6 +9,13 @@ LICENSE file contains this text. Releases 1.0.0 through 1.13.0 were
 distributed under the Apache License, Version 2.0; this License does not
 change them.
 
+This License governs copying, modification, and distribution of the Work.
+Running the Work, calling Provider Services, executing commands and tools,
+and the ownership of Output are addressed in TERMS.md, which is a notice of
+terms of use and does not grant or restrict copyright permissions. If
+TERMS.md and this License conflict on copying, modification, or
+distribution, this License prevails.
+
 Everyone is permitted to copy and distribute verbatim copies of this
 License document, but changing it is not allowed.
 
@@ -52,111 +59,135 @@ License document, but changing it is not allowed.
       "Contributor" shall mean the Licensor and any entity whose
       Contribution is incorporated into the Work.
 
-      "Output" shall mean the prompts, messages, code, text, files, tool
-      results, session records, and other material that You or the Work
-      generate or edit by running the Work or by using a Provider Service
-      through it. Output does not include the Work itself or third-party
-      material.
+      "License Notices" shall mean the copyright notices, the notice
+      that refers to this License, the disclaimer of warranty, and the
+      attribution notices contained in a NOTICE file.
 
-      "Provider Service" shall mean any third-party model, API,
-      application, or other service that the Work can call, including
-      any account, credential, or data used with it.
+      "Official Repository" shall mean the repository the Licensor
+      designates as the source of the Work.
 
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
+      "Contributor License Agreement" shall mean the separate agreement
+      in CLA.md under which the Licensor accepts Contributions into the
+      Official Repository.
 
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have
-      made, use, offer to sell, sell, import, and otherwise transfer the
-      Work, where such license applies only to those patent claims
-      licensable by such Contributor that are necessarily infringed by
-      their Contribution(s) alone or by combination of their
-      Contribution(s) with the Work to which such Contribution(s) was
-      submitted. If You institute patent litigation against any entity
-      (including a cross-claim or counterclaim in a lawsuit) alleging
-      that the Work or a Contribution incorporated within the Work
-      constitutes direct or contributory patent infringement, then any
-      patent licenses granted to You under this License for the Work
-      shall terminate as of the date such litigation is filed.
+      "Output" and "Provider Service" have the meanings given to them in
+      TERMS.md.
 
-   4. Redistribution. You may reproduce and distribute copies of the Work
-      or Derivative Works in any medium, with or without modifications,
-      and in Source or Object form, provided that You meet all of the
-      following conditions:
+   2. Grant of Copyright License. Subject to and conditioned on
+      compliance with Section 4 (Conditions of the License Grant), each
+      Contributor hereby grants to You a perpetual, worldwide,
+      non-exclusive, no-charge, royalty-free, irrevocable copyright
+      license to reproduce, prepare Derivative Works of, publicly display,
+      publicly perform, sublicense, and distribute the Work and such
+      Derivative Works in Source or Object form.
 
-      (a) You give every recipient a copy of this License; and
+   3. Grant of Patent License. Subject to and conditioned on compliance
+      with Section 4 (Conditions of the License Grant), each Contributor
+      hereby grants to You a perpetual, worldwide, non-exclusive,
+      no-charge, royalty-free, irrevocable (except as stated in this
+      section) patent license to make, have made, use, offer to sell,
+      sell, import, and otherwise transfer the Work, where such license
+      applies only to those patent claims licensable by such Contributor
+      that are necessarily infringed by their Contribution(s) alone or by
+      combination of their Contribution(s) with the Work to which such
+      Contribution(s) was submitted. If You institute patent litigation
+      against any entity (including a cross-claim or counterclaim in a
+      lawsuit) alleging that the Work or a Contribution incorporated
+      within the Work constitutes direct or contributory patent
+      infringement, then any patent licenses granted to You under this
+      License for the Work shall terminate as of the date such litigation
+      is filed.
 
-      (b) You keep all copyright, attribution, and license notices from
-          the Source form of the Work in the Source form of the Work or
-          Derivative Works that You distribute; and
+   4. Conditions of the License Grant.
 
-      (c) You cause modified files to carry prominent notices stating
-          that You changed the files and the date of the change; and
+      The permissions in Sections 2 and 3 are granted only on the
+      conditions in this section. These are conditions of the grant, not
+      independent promises. A distribution that does not satisfy every
+      condition is outside the grant: the permission to make that
+      distribution is not granted, and any permission You had under this
+      License to make it ends automatically at the moment of the failure,
+      without notice and without a period to cure. Section 9 states when
+      permission can be restored.
 
-      (d) If the Work includes a NOTICE file, any Derivative Works that
-          You distribute include a readable copy of the attribution
-          notices it contains, excluding those that do not pertain to any
-          part of the Derivative Works. A NOTICE file is for information
-          only and does not modify this License; and
+      (a) License copy. You give every recipient of the Work or a
+          Derivative Work a copy of this License.
 
-      (e) You do not remove or alter any copyright, attribution, or
-          license notice in the Work, and You do not impose terms that
-          restrict a recipient's rights under this License. You may add
-          Your own copyright notice for Your modifications.
+      (b) License Notices. You keep every License Notice in the Source
+          form of the Work or Derivative Work that You distribute.
 
-   5. Output, Provider Services, and Execution Risk.
+      (c) Marked changes. Each file You modify carries a prominent
+          notice stating that You changed the file and the date of the
+          change.
 
-      (a) Output is Yours. The Licensor claims no copyright or other
-          rights in Output. Nothing in this License grants the Licensor
-          rights in Your Output or requires You to license Output to
-          anyone. Your rights in Output may also be governed by the terms
-          of the Provider Service that produced it; this License does not
-          change those terms.
+      (d) NOTICE file. If the Work includes a NOTICE file, every
+          Derivative Work You distribute includes a readable copy of the
+          attribution notices it contains, except notices that do not
+          pertain to any part of the Derivative Work. A NOTICE file is
+          for information only and does not modify this License.
 
-      (b) Provider Services. The Work calls a Provider Service only with
-          credentials and configuration that You provide. This License
-          grants no rights in any Provider Service, model, API, or data.
-          The Licensor is not a party to the terms between You and a
-          provider, including its fees, quotas, and acceptable-use rules.
+      (e) No further restrictions. You do not impose terms on recipients
+          that restrict the rights this License grants, and You do not
+          remove or alter any License Notice. You may add Your own
+          copyright notice for Your modifications.
 
-      (c) Execution. The Work can run commands, modify files, start other
-          programs, control applications, and send data to Provider
-          Services. You are responsible for the commands and actions that
-          You allow it to run, the credentials that You supply, and the
-          data that You send. Sandboxing, allow lists, and confirmation
-          rules are configurable safeguards; they are not a guarantee
-          that a command or a model output is safe, and they do not
-          replace Your own review.
+   5. No Endorsement.
 
-      (d) This section states the scope of the grant and how
-          responsibility is allocated. It does not limit the rights
-          granted in Sections 2 and 3.
+      You may refer to the Work by its name to describe its origin. You
+      must not:
 
-   6. Contributions. Unless You explicitly state otherwise, any
-      Contribution intentionally submitted for inclusion in the Work
-      shall be provided under the terms and conditions of this License,
-      without additional terms or conditions. Nothing in this section
-      overrides a separate written agreement between You and the
-      Licensor.
+      (a) state or imply that the Licensor sponsors, endorses, or
+          approves You, a modified version, or a product or service
+          offered through it;
 
-   7. Disclaimer of Warranty. Unless required by applicable law or agreed
-      to in writing, the Work is provided on an "AS IS" BASIS, WITHOUT
+      (b) misrepresent the origin of the Work or of a modified version,
+          or present a modified version as the unmodified Work; or
+
+      (c) use the Licensor's names or logos in a way that suggests an
+          official connection.
+
+      This License grants no right to use the Licensor's names or logos
+      beyond the descriptive references permitted here. Misrepresentation
+      of origin or endorsement may be addressed under the law of unfair
+      competition and false advertising, independently of this License.
+
+   6. Contributions and the Contributor License Agreement.
+
+      (a) Each Contributor keeps the copyright in its Contribution.
+
+      (b) By submitting a Contribution, unless You mark it "Not a
+          Contribution", You grant the Licensor a perpetual, worldwide,
+          non-exclusive, royalty-free, irrevocable license to reproduce,
+          modify, distribute, and sublicense the Contribution as part of
+          the Work, under this License or another license the Licensor
+          chooses.
+
+      (c) The Licensor accepts Contributions into the Official
+          Repository only under the Contributor License Agreement in
+          CLA.md. That agreement grants the Licensor the right to bring,
+          settle, and enforce claims for infringement of the Contribution
+          and leaves the Contributor free to use its own Contribution.
+
+      (d) The Licensor keeps the repository history and the signed
+          Contributor License Agreements as evidence of the chain of
+          rights in the Work.
+
+   7. Disclaimer of Warranty. To the maximum extent permitted by
+      applicable law, and unless required by applicable law or agreed to
+      in writing, the Work is provided on an "AS IS" BASIS, WITHOUT
       WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied,
       including warranties of TITLE, NON-INFRINGEMENT, MERCHANTABILITY,
       and FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible
       for determining whether the Work is appropriate for Your use and
-      for the risks of using it, including model output and the commands
-      that the Work executes.
+      for the risks of using it. Nothing in this License excludes or
+      limits any warranty, condition, or liability that applicable law
+      does not allow to be excluded or limited, including liability for
+      intentional misconduct, gross negligence, or death or personal
+      injury.
 
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
+   8. Limitation of Liability. To the maximum extent permitted by
+      applicable law, in no event and under no legal theory, whether in
+      tort (including negligence), contract, or otherwise, unless
+      required by applicable law (such as deliberate and grossly
       negligent acts) or agreed to in writing, shall any Contributor be
       liable to You for damages, including any direct, indirect, special,
       incidental, or consequential damages arising from this License or
@@ -164,25 +195,116 @@ License document, but changing it is not allowed.
       loss of goodwill, work stoppage, loss of data, computer failure or
       malfunction, or any other commercial damages or losses), even if
       such Contributor has been advised of the possibility of such
-      damages.
+      damages. This section does not exclude or limit liability for
+      intentional misconduct, gross negligence, death or personal injury,
+      or any other liability that applicable law does not allow to be
+      excluded or limited.
 
-   9. Term, Termination, and Cure. This License is perpetual. It
-      terminates automatically if You materially breach it. If You cure
-      the breach within 30 days after You learn of it, Your rights are
-      reinstated as of the date of the breach; the Licensor may also
-      reinstate Your rights in writing. On termination You must stop
-      distributing the Work and Derivative Works. Sections 5, 7, 8, 10,
-      and 11 survive termination, and termination does not revoke rights
-      validly granted to third parties under this License.
+   9. Term, Termination, and Reinstatement.
 
-  10. Additional Liability Offers. When distributing the Work or
-      Derivative Works, You may offer support, warranty, indemnity, or
-      other liability obligations and charge for them, but only on Your
-      own behalf and Your sole responsibility, and only if You agree to
-      indemnify, defend, and hold each Contributor harmless for any
-      liability or claim arising from Your offer.
+      (a) This License is perpetual while You comply with Section 4.
 
-  11. Versions and Applicability.
+      (b) Automatic termination. If You fail to satisfy any condition in
+          Section 4, Your permission to distribute under this License
+          ends automatically when the failure occurs. No notice, grace
+          period, or cure period is required for that termination.
+
+      (c) Curable failures. For a first failure that is not a Serious
+          Failure, permission is reinstated with effect from the date of
+          the failure if, within 30 days after You learn of the failure,
+          You completely cure it, stop the non-compliant distribution,
+          and notify the Licensor in writing.
+
+      (d) Serious Failures. A failure is not curable under (c), and
+          permission is restored only by a written reinstatement signed
+          by the Licensor, if it consists of:
+
+          (i) removing, altering, or concealing any License Notice, or
+              removing the copyright notice of the Licensor;
+
+          (ii) presenting a modified version as the unmodified Work, or
+               otherwise concealing the origin of a Derivative Work;
+
+          (iii) continuing a non-compliant distribution after learning
+                of the failure; or
+
+          (iv) a failure that has already been cured once under (c).
+
+      (e) On termination You must stop distributing the Work and
+          Derivative Works, and delete or remove copies that You control
+          to the extent required by law.
+
+      (f) A recipient who received the Work or a Derivative Work from You
+          in compliance with Section 4 keeps its rights under this
+          License.
+
+  10. Remedies.
+
+      Because the permissions in Sections 2 and 3 are conditioned on
+      Section 4, a distribution that fails Section 4 is made without
+      permission. To the extent permitted by law, the Licensor may seek,
+      whether or not actual damage is proved:
+
+      (a) an injunction to stop the infringing act, including an order to
+          take down, disable, or block access to infringing copies;
+
+      (b) removal, destruction, or recall of infringing copies and of the
+          products, listings, and download pages that carry them;
+
+      (c) damages measured by the Licensor's actual loss, the profits the
+          infringer obtained from the infringement, or a reasonable
+          royalty for the rights infringed, and statutory damages where
+          the law provides them;
+
+      (d) the reasonable expenses of stopping the infringement and
+          proving it, including attorney fees, notarization and
+          evidence-preservation fees, audit and forensic fees, and
+          travel expenses;
+
+      (e) publication of the judgment or of a correction at the
+          infringer's expense, where the law allows it.
+
+      These remedies are cumulative and do not exclude any other remedy
+      available under copyright law, patent law, or unfair competition
+      law.
+
+  11. Governing Law and Jurisdiction.
+
+      (a) This License is governed by the laws of the People's Republic
+          of China, without regard to its conflict-of-laws rules.
+
+      (b) The people's court with jurisdiction at the Licensor's domicile
+          has jurisdiction over a dispute arising from this License or
+          from the Work, to the extent permitted by law. A right that
+          mandatory law gives You to bring proceedings in another place
+          is not affected.
+
+  12. Severability, No Waiver, and Entire License.
+
+      (a) If a provision of this License is held invalid or
+          unenforceable, it is enforced to the minimum extent necessary
+          to give effect to its purpose; if it cannot be enforced at all,
+          it is severed, and the remaining provisions continue in full
+          force.
+
+      (b) A failure to enforce a provision is not a waiver of it. A
+          waiver is effective only when it is in writing and only for the
+          instance for which it is given.
+
+      (c) This License is the entire license for copying, modification,
+          and distribution of the Work. TERMS.md covers running the Work
+          and the use of Provider Services, and grants no copyright
+          permission.
+
+  13. Notices. A notice under this License must be in writing. A notice
+      to the Licensor is effective when it is delivered to the contact
+      given in the NOTICE file or published in the Official Repository. A
+      notice to You is effective when it is sent to the last contact You
+      provided to the Licensor or, if You provided none, when it is
+      published in the Official Repository, for example in the LICENSE or
+      NOTICE file.
+
+  14. Versions and Applicability.
 
       (a) This License applies to every release of the Work whose LICENSE
           file contains this text, starting with MinimalCode 1.14.0.
@@ -194,8 +316,15 @@ License document, but changing it is not allowed.
       (c) The Licensor may publish later versions of this License. A later
           version applies only to releases that name it. You may also
           choose to apply a later version to a Derivative Work of a
-          release distributed under this version, if the later version is
-          published by the Licensor.
+          release distributed under this version, if the later version
+          has been published by the Licensor.
+
+  15. Additional Liability Offers. When distributing the Work or
+      Derivative Works, You may offer support, warranty, indemnity, or
+      other liability obligations and charge for them, but only on Your
+      own behalf and Your sole responsibility, and only if You agree to
+      indemnify, defend, and hold each Contributor harmless for any
+      liability or claim arising from Your offer.
 
                         END OF TERMS AND CONDITIONS
 

@@ -22,6 +22,22 @@ done
 re-run after a partial publish. Add `--latest` only to the newest version; older
 releases stay non-latest.
 
+Releases from 1.14.0 also carry the license documents and the SBOM as assets:
+
+```bash
+python scripts/sbom.py --output sbom.cdx.json
+gh release create "v$version" \
+  --title "$version" \
+  --notes-file ".github/releases/v$version.md" \
+  --verify-tag --latest \
+  NOTICE sbom.cdx.json
+```
+
+`NOTICE` and `sbom.cdx.json` are generated from the tagged tree; the SBOM lists
+the Work and its runtime dependency with versions taken from the same checkout.
+Older releases predate the custom license and do not get these assets
+retroactively.
+
 To regenerate the notes for every version that still has a changelog section,
 walk `CHANGELOG.md` headings (`## <version>`), keep everything except
 `### 测试`, and append the link line. Do not edit a released note in place to

@@ -9,5 +9,6 @@ __pycache__/
 .playwright-mcp/
 build/
 dist/
+sbom.cdx.json
 .venv/
 .vscode/

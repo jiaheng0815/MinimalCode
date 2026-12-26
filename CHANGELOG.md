@@ -23,7 +23,15 @@
 - `deepseek` 与 `deepseek-anthropic` 预设的 `server_tools.enabled` 默认改为 `true`（`web_search` / `read_url` 单独可关），旧的「服务端工具是错误路径」启动提示已静默。
 - 顶层 `thinking` 默认值由 `high` 改为 `max`；`ninfer` / `llama` / `basalt` 预设仍以 `thinking: xhigh` 覆盖，显式 `--thinking` 和交互式 `/effort` 继续优先。
 - 默认配置拆分并移出项目包：`defaults.json` 只保留核心设置，39 个供应商预设移到 `models.json`，联网厂商移到 `search.json`；项目包内不再包含任何配置 JSON，`minimalcode init` 会把这三份可编辑文件写到配置目录（`~/.MinimalCode/`），`settings.json` 模板不再复制这些内容。
-- 许可证从 Apache License 2.0 改为自定义的 MinimalCode Open License 1.0（MCOL-1.0，SPDX `LicenseRef-MinimalCode-1.0`），自 1.14.0 起生效；1.0.0–1.13.0 仍为 Apache-2.0。新许可保留原有的宽松授权、专利授权、署名义务与免责/责任限制，并明确：模型输出与会话文件归用户所有，供应商 API 条款独立，命令执行由用户负责；不设商标条款，项目名称可自由使用。
+- 许可证从 Apache License 2.0 改为自定义的 MinimalCode Open License 1.0（MCOL-1.0，SPDX `LicenseRef-MinimalCode-1.0`），自 1.14.0 起生效；1.0.0–1.13.0 仍为 Apache-2.0。许可拆分并重构：
+  - 第 4 条把署名、标注修改、附许可证与 NOTICE 写成**授权条件**：任一条件不满足，该次分发即在授权之外，许可自动终止，无需通知与等待期；
+  - 第 9 条区分可补救与不可补救：首次一般遗漏可在知情后 30 天内补救并书面通知（效力追溯）；故意删除或隐藏声明、修改版冒充原版、知情后继续分发、重复违反属于严重违约，只能书面同意恢复；
+  - 新增第 10 条救济（停止侵害与下架、删除/召回、实际损失或侵权获利或合理许可费/法定赔偿、律师费与公证费等合理开支）；
+  - 第 7、8 条按中国法收敛免责范围，故意、重大过失、人身损害等法定责任不排除；第 12 条增加可分割与不弃权；
+  - 第 5 条改为不背书条款（不得暗示官方认可、不得虚假表示来源），按反不正当竞争与虚假宣传处理，不设商标许可；
+  - 第 6 条与新增 `CLA.md` 补强权利链：贡献者保留版权，官方仓库只接收签署 CLA 的贡献，CLA 授予分发权与书面维权授权；
+  - 新增第 11、13、14 条：中国法管辖、书面通知、版本适用（旧版本仍按 Apache-2.0）；
+  - 运行工具、供应商服务、命令执行与输出归属移入 `TERMS.md`，`LICENSE` 只管复制、修改与分发；新增 `NOTICE`、CycloneDX 1.5 SBOM（`scripts/sbom.py`）并在 1.14.0 起随 release 发布。
 
 ### 修复
 
